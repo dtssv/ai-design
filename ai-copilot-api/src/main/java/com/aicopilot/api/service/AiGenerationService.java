@@ -152,7 +152,7 @@ public class AiGenerationService {
 
         CodeSnapshot latestSnapshot = conversationService.getLatestSnapshot(conversationId);
         boolean fixMode = projectMemoryService.isFixModeRequest(
-                request.getContent(), request.getSandboxErrors(), latestSnapshot);
+                request.getContent(), latestSnapshot);
 
         boolean useAgentLoop = !fixMode && shouldUseAgentLoop(request, conversation, memory);
         int maxIterations = resolveMaxIterations(request, useAgentLoop);
@@ -353,11 +353,6 @@ public class AiGenerationService {
                     "[对话历史摘要]\n" + conversation.getContextSummary()));
         }
 
-        String sandboxErrorContext = projectMemoryService.buildSandboxErrorContext(request.getSandboxErrors());
-        if (!sandboxErrorContext.isBlank()) {
-            messages.add(Map.of("role", "system", "content", sandboxErrorContext));
-        }
-
         List<Message> recentMessages = conversationService.getRecentMessages(
                 conversation.getId(), RECENT_MESSAGES_KEEP);
         for (Message msg : recentMessages) {
@@ -378,9 +373,7 @@ public class AiGenerationService {
                 List<Map<String, String>> allFiles = objectMapper.readValue(
                         snapshot.getFiles(), new TypeReference<List<Map<String, String>>>() {});
                 List<String> inferred = projectMemoryService.resolveRelevantFiles(
-                        request.getContent(),
-                        request.getSandboxErrors() != null ? request.getSandboxErrors() : List.of(),
-                        allFiles);
+                        request.getContent(), allFiles);
                 mergedTargets.addAll(inferred);
             } catch (Exception ignored) {
             }
@@ -391,7 +384,6 @@ public class AiGenerationService {
                     .targetFiles(mergedTargets)
                     .recentlyChanged(recentChanged)
                     .lastChangedFiles(memory.getLastChangedFiles() != null ? memory.getLastChangedFiles() : List.of())
-                    .sandboxErrors(request.getSandboxErrors() != null ? request.getSandboxErrors() : List.of())
                     .maxFullFiles(fixMode ? 15 : 10)
                     .build();
 
@@ -996,7 +988,7 @@ public class AiGenerationService {
 
     private boolean shouldUseAgentLoop(GenerateRequest request, Conversation conversation, ProjectMemory memory) {
         if (projectMemoryService.isFixModeRequest(
-                request.getContent(), request.getSandboxErrors(),
+                request.getContent(),
                 conversationService.getLatestSnapshot(conversation.getId()))) {
             return false;
         }

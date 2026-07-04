@@ -54,40 +54,6 @@ function findEntry(files: CodeFile[], priorities: string[]): CodeFile | undefine
     return files[0];
 }
 
-/** 沙箱错误上报脚本 — 通过 postMessage 将错误传递给父页面 */
-function buildErrorReporterScript(): string {
-    return `<script>
-(function(){
-  function report(msg, file) {
-    try {
-      if (window.parent !== window) {
-        window.parent.postMessage({ type: 'sandbox_error', message: String(msg), file: file || '' }, '*');
-      }
-    } catch (_) {}
-  }
-  window.__sandboxReport = report;
-  var prevOnError = window.onerror;
-  window.onerror = function(m, s, l, c, e) {
-    report(e && e.stack ? e.stack : m, s || '');
-    if (prevOnError) return prevOnError.apply(this, arguments);
-    return false;
-  };
-  window.onunhandledrejection = function(ev) {
-    var r = ev.reason;
-    report(r && r.stack ? r.stack : r, '');
-  };
-})();
-<\/script>`;
-}
-
-function injectErrorReporter(html: string): string {
-    if (!html) return html;
-    const script = buildErrorReporterScript();
-    if (html.includes('</head>')) return html.replace('</head>', script + '\n</head>');
-    if (html.includes('<body')) return html.replace(/<body/i, script + '\n<body');
-    return script + '\n' + html;
-}
-
 // ======================== 1. 纯 HTML ========================
 
 function buildHtmlSandbox(files: CodeFile[]): string {
@@ -127,8 +93,8 @@ function buildHtmlSandbox(files: CodeFile[]): string {
         return html;
     };
 
-    if (htmlFile) return injectErrorReporter(processHtml(htmlFile.content));
-    return injectErrorReporter(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
+    if (htmlFile) return processHtml(htmlFile.content);
+    return `<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
 ${cssFiles.map(f => `<style>${f.content}</style>`).join('\n')}
 </head><body><div id="root"></div>
 ${jsFiles.map(f => `<script>${f.content}<\/script>`).join('\n')}
@@ -184,16 +150,14 @@ function buildModuleRuntime(
     lines.push('  var mMap={};MODULES.forEach(function(m){mMap[m.path]=m;});');
     lines.push('  var B={};' + builtinLines);
     lines.push('');
-    lines.push('  function showErr(e, fileHint){');
-    lines.push('    var msg=(typeof e==="string")?e:(e&&e.stack?e.stack:String(e));');
+    lines.push('  function showErr(e){');
     lines.push('    var b=document.getElementById("__err");');
     lines.push('    if(!b){b=document.createElement("div");b.id="__err";b.style.cssText="position:fixed;top:0;left:0;right:0;background:#fee2e2;color:#b91c1c;padding:12px 16px;font:12px monospace;z-index:99999;white-space:pre-wrap;max-height:50vh;overflow:auto;border-bottom:2px solid #b91c1c";document.body.prepend(b);}');
-    lines.push('    b.textContent="预览错误: "+msg;');
+    lines.push('    b.textContent="预览错误: "+(e&&e.stack?e.stack:String(e));');
     lines.push('    console.error(e);');
-    lines.push('    try{if(window.__sandboxReport)window.__sandboxReport(msg,fileHint||"");else if(window.parent!==window)window.parent.postMessage({type:"sandbox_error",message:msg,file:fileHint||""},"*");}catch(_){}');
     lines.push('  }');
-    lines.push('  window.onerror=function(_m,_s,_l,_c,e){showErr(e||_m,_s);};');
-    lines.push('  window.onunhandledrejection=function(ev){showErr(ev.reason,"");};');
+    lines.push('  window.onerror=function(_m,_s,_l,_c,e){showErr(e||_m);};');
+    lines.push('  window.onunhandledrejection=function(ev){showErr(ev.reason);};');
     lines.push('');
     lines.push('  function resolvePath(from,ref){');
     lines.push('    if(!ref)return null;');
@@ -235,7 +199,7 @@ function buildModuleRuntime(
     lines.push('    var code;');
     lines.push('    try{');
     lines.push('      code=Babel.transform(file.content,{presets:presets,plugins:[["transform-modules-commonjs",{strictMode:false}]],filename:path,sourceType:"module"}).code;');
-    lines.push('    }catch(e){showErr("编译失败 ["+path+"]: "+e.message,path);throw e;}');
+    lines.push('    }catch(e){showErr("编译失败 ["+path+"]: "+e.message);throw e;}');
     lines.push('');
     lines.push('    var localReq=function(ref){');
     lines.push('      var r=resolvePath(path,ref);');
@@ -244,7 +208,7 @@ function buildModuleRuntime(
     lines.push('    };');
     lines.push('    try{');
     lines.push('      (new Function("require","module","exports","React",code))(localReq,mod,mod.exports,window.React||undefined);');
-    lines.push('    }catch(e){showErr("执行失败 ["+path+"]: "+e.message,path);throw e;}');
+    lines.push('    }catch(e){showErr("执行失败 ["+path+"]: "+e.message);throw e;}');
     lines.push('    return mod.exports;');
     lines.push('  }');
     lines.push('');
@@ -269,7 +233,7 @@ function buildModuleRuntime(
     lines.push('      var comp=mod.exports.default||mod.exports;');
     lines.push('      if(renderMod.exports.render)comp.render=renderMod.exports.render;');
     lines.push('      if(!mod.exports.default)mod.exports.default=comp;');
-    lines.push('    }catch(e){showErr("Vue SFC编译失败["+path+"]: "+e.message,path);}');
+    lines.push('    }catch(e){showErr("Vue SFC编译失败["+path+"]: "+e.message);}');
     lines.push('  }');
     lines.push('');
     // 启动
@@ -296,7 +260,7 @@ function buildReactSandbox(files: CodeFile[]): string {
     // 如果入口本身是 App 组件（没有 main/index 包装），则自动挂载
     const isAppEntry = entry ? /App\.(tsx|jsx)$/.test(entry.path) : false;
 
-    return injectErrorReporter([
+    return [
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">',
         '<script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"><\/script>',
         '<script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"><\/script>',
@@ -307,7 +271,7 @@ function buildReactSandbox(files: CodeFile[]): string {
         '<div id="root"></div>',
         buildModuleRuntime(moduleFiles, entry?.path || '', builtins, { autoMountReact: isAppEntry }),
         '</body></html>',
-    ].join('\n'));
+    ].join('\n');
 }
 
 // ======================== 3. Vue ========================
@@ -318,7 +282,7 @@ function buildVueSandbox(files: CodeFile[]): string {
     const builtins: [string, string][] = [['vue', 'window.Vue']];
     const isVueEntry = entry ? /\.vue$/.test(entry.path) : false;
 
-    return injectErrorReporter([
+    return [
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">',
         '<script src="https://unpkg.com/vue@3/dist/vue.global.js"><\/script>',
         '<script src="https://unpkg.com/@vue/compiler-sfc@3/dist/compiler-sfc.global.js"><\/script>',
@@ -329,7 +293,7 @@ function buildVueSandbox(files: CodeFile[]): string {
         '<div id="app"></div>',
         buildModuleRuntime(moduleFiles, entry?.path || '', builtins, { autoMountVue: isVueEntry }),
         '</body></html>',
-    ].join('\n'));
+    ].join('\n');
 }
 
 // ======================== 4. TypeScript ========================
@@ -348,7 +312,7 @@ function buildTypeScriptSandbox(files: CodeFile[]): string {
         return html;
     }
 
-    return injectErrorReporter([
+    return [
         '<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">',
         '<script src="https://unpkg.com/@babel/standalone/babel.min.js"><\/script>',
         buildCssInject(files),
@@ -356,7 +320,7 @@ function buildTypeScriptSandbox(files: CodeFile[]): string {
         '<div id="root"></div>',
         buildModuleRuntime(moduleFiles, entry?.path || '', [], {}),
         '</body></html>',
-    ].join('\n'));
+    ].join('\n');
 }
 
 // ======================== 统一入口 ========================

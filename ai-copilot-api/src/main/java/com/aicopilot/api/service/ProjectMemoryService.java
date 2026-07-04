@@ -63,9 +63,6 @@ public class ProjectMemoryService {
 
     private static final Pattern FILE_PATH_PATTERN = Pattern.compile(
             "(?:src/)?[\\w./-]+\\.(?:tsx|ts|jsx|js|vue|css|html|json)", Pattern.CASE_INSENSITIVE);
-    private static final Pattern ERROR_FILE_PATTERN = Pattern.compile(
-            "\\[([^\\]]+\\.(?:tsx|ts|jsx|js|vue|css|html))\\]|at\\s+([^:(]+\\.(?:tsx|ts|jsx|js|vue))(?::\\d+)?",
-            Pattern.CASE_INSENSITIVE);
     private static final Pattern IMPORT_PATTERN = Pattern.compile(
             "(?:import\\s+[^'\"]+from\\s+|require\\s*\\(\\s*)['\"]([^'\"]+)['\"]",
             Pattern.MULTILINE);
@@ -221,9 +218,7 @@ public class ProjectMemoryService {
     /**
      * 判断是否为反馈修复模式（禁用 Agent Loop，扩大文件注入）
      */
-    public boolean isFixModeRequest(String userContent, List<String> sandboxErrors,
-            CodeSnapshot snapshot) {
-        if (sandboxErrors != null && !sandboxErrors.isEmpty()) return true;
+    public boolean isFixModeRequest(String userContent, CodeSnapshot snapshot) {
         if (userContent == null || userContent.isBlank()) return false;
         String lower = userContent.toLowerCase();
         for (String kw : FIX_KEYWORDS) {
@@ -241,30 +236,13 @@ public class ProjectMemoryService {
     }
 
     /**
-     * 构建沙箱错误上下文
-     */
-    public String buildSandboxErrorContext(List<String> sandboxErrors) {
-        if (sandboxErrors == null || sandboxErrors.isEmpty()) return "";
-        StringBuilder sb = new StringBuilder();
-        sb.append("[沙箱预览错误 — 用户反馈前自动采集]\n");
-        sb.append("以下错误来自浏览器沙箱预览，请优先修复这些问题：\n\n");
-        int i = 1;
-        for (String err : sandboxErrors) {
-            if (err == null || err.isBlank()) continue;
-            String trimmed = err.length() > 800 ? err.substring(0, 800) + "..." : err;
-            sb.append(i++).append(". ").append(trimmed).append("\n\n");
-        }
-        return sb.toString();
-    }
-
-    /**
      * 构建修复模式专用指令
      */
     public String buildFixModeInstruction() {
         return """
                 [修复模式]
                 这是一次针对已有代码的问题修复，不是新功能开发。请：
-                1. 仔细阅读沙箱错误信息和用户反馈
+                1. 仔细阅读用户反馈中指出的问题
                 2. 只修改与问题相关的文件，保持其他文件不变
                 3. 修复后简要说明根因和修改内容
                 4. 不要重新规划或分阶段生成
@@ -421,10 +399,9 @@ public class ProjectMemoryService {
     }
 
     /**
-     * 从用户消息和沙箱错误中解析提及/相关的文件路径
+     * 从用户消息中解析提及/相关的文件路径
      */
-    public List<String> resolveRelevantFiles(String userContent, List<String> sandboxErrors,
-            List<Map<String, String>> allFiles) {
+    public List<String> resolveRelevantFiles(String userContent, List<Map<String, String>> allFiles) {
         Set<String> mentioned = new LinkedHashSet<>();
         Map<String, String> pathByLower = new HashMap<>();
         Map<String, String> nameToPath = new HashMap<>();
@@ -439,20 +416,6 @@ public class ProjectMemoryService {
             Matcher m = FILE_PATH_PATTERN.matcher(userContent);
             while (m.find()) {
                 matchFileRef(m.group(), pathByLower, nameToPath, mentioned);
-            }
-        }
-        if (sandboxErrors != null) {
-            for (String err : sandboxErrors) {
-                if (err == null) continue;
-                Matcher m = ERROR_FILE_PATTERN.matcher(err);
-                while (m.find()) {
-                    String ref = m.group(1) != null ? m.group(1) : m.group(2);
-                    if (ref != null) matchFileRef(ref, pathByLower, nameToPath, mentioned);
-                }
-                Matcher m2 = FILE_PATH_PATTERN.matcher(err);
-                while (m2.find()) {
-                    matchFileRef(m2.group(), pathByLower, nameToPath, mentioned);
-                }
             }
         }
         return new ArrayList<>(mentioned);
@@ -539,9 +502,8 @@ public class ProjectMemoryService {
 
         Set<String> entryPatterns = Set.of("index.html", "main.tsx", "main.jsx", "App.tsx", "App.jsx", "app.js", "index.ts");
 
-        // 1. 用户消息/沙箱错误中提及的文件 + 一层依赖
-        List<String> relevant = resolveRelevantFiles(
-                options.getUserContent(), options.getSandboxErrors(), allFiles);
+        // 1. 用户消息中提及的文件 + 一层依赖
+        List<String> relevant = resolveRelevantFiles(options.getUserContent(), allFiles);
         paths.addAll(relevant);
         for (String rel : new ArrayList<>(relevant)) {
             paths.addAll(resolveImportDependencies(rel, allFiles));

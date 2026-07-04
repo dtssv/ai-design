@@ -83,11 +83,6 @@ export default function WorkspaceMain() {
         content?: string;
         changedFiles?: string[];
     }>>([]);
-
-    /** 沙箱预览采集的错误（最多保留 5 条） */
-    const [sandboxErrors, setSandboxErrors] = useState<string[]>([]);
-    /** 发送时是否自动附带沙箱错误 */
-    const [attachSandboxErrors, setAttachSandboxErrors] = useState(true);
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const iframeRef = useRef<HTMLIFrameElement>(null);
 
@@ -123,29 +118,6 @@ export default function WorkspaceMain() {
     }, [currentConversation?.id]);
     useEffect(() => { if (snapshots.length > 0 && !currentSnapshotId) loadSnapshot(snapshots[0].id); }, [snapshots]);
     useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, streamText]);
-
-    // 监听沙箱 iframe 上报的预览错误
-    useEffect(() => {
-        const handler = (event: MessageEvent) => {
-            if (event.data?.type !== 'sandbox_error') return;
-            const msg = String(event.data.message || '').trim();
-            if (!msg) return;
-            const file = event.data.file ? `[${event.data.file}] ` : '';
-            const full = file + msg;
-            setSandboxErrors(prev => {
-                if (prev.some(e => e === full)) return prev;
-                const next = [...prev, full];
-                return next.length > 5 ? next.slice(-5) : next;
-            });
-        };
-        window.addEventListener('message', handler);
-        return () => window.removeEventListener('message', handler);
-    }, []);
-
-    // 代码快照切换时清空旧错误（新预览会重新采集）
-    useEffect(() => {
-        setSandboxErrors([]);
-    }, [currentSnapshotId]);
 
     // 流式文本变化时实时解析代码文件
     useEffect(() => {
@@ -216,7 +188,6 @@ export default function WorkspaceMain() {
         setInput(''); setAttachments([]); setGenerating(true); setStreamText(''); setStreamFiles([]); setAgentSteps([]);
 
         let fullText = '';
-        const errorsToSend = attachSandboxErrors && sandboxErrors.length > 0 ? [...sandboxErrors] : undefined;
         fetchSSE(
             `/conversations/${convId}/generate`,
             {
@@ -225,7 +196,6 @@ export default function WorkspaceMain() {
                 imageUrls: imageUrls.length ? imageUrls : undefined,
                 fileUrls: fileUrls.length ? fileUrls : undefined,
                 knowledgeBaseIds: selectedKbIds.length ? selectedKbIds : undefined,
-                sandboxErrors: errorsToSend,
             },
             (event: SseEventData) => {
                 if (event.type === 'text_delta' && event.content) { fullText += event.content; setStreamText(fullText); }
@@ -254,14 +224,14 @@ export default function WorkspaceMain() {
                         content: fullText, codeSnapshotId: event.snapshotId, tokenUsage: event.tokenUsage,
                         modelUsed: event.model, createdAt: new Date().toISOString(),
                     });
-                    setStreamText(''); setGenerating(false); setStreamFiles([]); setAgentSteps([]); setSandboxErrors([]);
+                    setStreamText(''); setGenerating(false); setStreamFiles([]); setAgentSteps([]);
                     fetchSnapshots(convId).then(() => { if (event.snapshotId) loadSnapshot(event.snapshotId); });
                 }
             },
             () => setGenerating(false),
             () => setGenerating(false),
         );
-    }, [input, generating, currentConversation, id, apiKeySource, selectedKeyId, selectedModel, attachments, selectedKbIds, attachSandboxErrors, sandboxErrors]);
+    }, [input, generating, currentConversation, id, apiKeySource, selectedKeyId, selectedModel, attachments, selectedKbIds]);
 
     const handleKeyDown = (e: React.KeyboardEvent) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); } };
 
@@ -588,16 +558,6 @@ export default function WorkspaceMain() {
                         </div>
                     )}
 
-                    {sandboxErrors.length > 0 && (
-                        <label className={styles.attachErrorsToggle}>
-                            <input type="checkbox" checked={attachSandboxErrors}
-                                onChange={e => setAttachSandboxErrors(e.target.checked)} />
-                            发送时附带 {sandboxErrors.length} 条预览错误
-                            <button type="button" className={styles.clearErrorsBtn}
-                                onClick={() => setSandboxErrors([])}>清除</button>
-                        </label>
-                    )}
-
                     <div className={styles.chatInput}>
                         <textarea value={input} onChange={e => setInput(e.target.value)} onKeyDown={handleKeyDown}
                             placeholder="描述你想要的页面效果..." rows={3} disabled={generating} />
@@ -635,14 +595,7 @@ export default function WorkspaceMain() {
                     </div>
                     <div className={styles.toolbarActions}>
                         {rightTab === 'preview' && (
-                            <>
-                                {sandboxErrors.length > 0 && (
-                                    <span className={styles.sandboxErrorBadge} title={sandboxErrors.join('\n')}>
-                                        {sandboxErrors.length} 个预览错误
-                                    </span>
-                                )}
-                                <button className="btn-outline" style={{ padding: '4px 10px', fontSize: 12 }} onClick={handleRefreshPreview} disabled={!sandboxHtml}>刷新预览</button>
-                            </>
+                            <button className="btn-outline" style={{ padding: '4px 10px', fontSize: 12 }} onClick={handleRefreshPreview} disabled={!sandboxHtml}>刷新预览</button>
                         )}
                         <button className="btn-outline" style={{ padding: '4px 10px', fontSize: 12 }} onClick={handleDownload} disabled={!currentSnapshotId}>下载ZIP</button>
                         <button className="btn-outline" style={{ padding: '4px 10px', fontSize: 12 }} onClick={handleShare} disabled={!currentSnapshotId && snapshots.length === 0}>分享</button>

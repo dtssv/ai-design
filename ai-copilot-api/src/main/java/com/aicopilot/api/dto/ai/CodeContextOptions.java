@@ -36,10 +36,6 @@ public class CodeContextOptions {
     @Builder.Default
     private List<String> lastChangedFiles = new ArrayList<>();
 
-    /** 沙箱预览错误（用于解析出错文件） */
-    @Builder.Default
-    private List<String> sandboxErrors = new ArrayList<>();
-
     /** 注入完整内容的最大文件数 */
     @Builder.Default
     private int maxFullFiles = 10;

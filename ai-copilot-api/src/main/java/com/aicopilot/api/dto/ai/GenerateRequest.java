@@ -40,10 +40,4 @@ public class GenerateRequest {
 
     /** Agent Loop 最大轮次（可选，默认由配置决定） */
     private Integer maxIterations;
-
-    /**
-     * 沙箱预览错误信息（可选，由前端 iframe postMessage 采集）
-     * 反馈修复时自动注入 Prompt，帮助 AI 定位问题
-     */
-    private List<String> sandboxErrors;
 }
