@@ -70,6 +70,10 @@ ai:
   api-key-pool:
     retry-count: 3
     timeout-seconds: 300
+  agent-loop:
+    enabled: true
+    max-iterations: 6
+    auto-detect-min-chars: 150
 
 logging:
   level:

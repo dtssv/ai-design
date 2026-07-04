@@ -21,5 +21,7 @@ public class Conversation extends BaseEntity {
     private Long apiKeyId;
     /** 对话上下文摘要（滚动压缩，避免超Token） */
     private String contextSummary;
+    /** 项目结构化记忆（架构、阶段计划、文件索引） */
+    private String projectMemory;
     private Long createdBy;
 }
