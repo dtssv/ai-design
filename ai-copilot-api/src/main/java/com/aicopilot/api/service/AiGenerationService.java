@@ -17,6 +17,7 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import com.aicopilot.api.common.exception.BizException;
 import com.aicopilot.api.common.result.ResultCode;
+import com.aicopilot.api.dto.ai.CodeContextOptions;
 import com.aicopilot.api.dto.ai.GenerateRequest;
 import com.aicopilot.api.dto.ai.ProjectMemory;
 import com.aicopilot.api.dto.ai.SseEvent;
@@ -149,7 +150,11 @@ public class AiGenerationService {
         int turnNumber = conversationService.getMessages(conversationId).size();
         projectMemoryService.recordUserIntent(memory, turnNumber, request.getContent());
 
-        boolean useAgentLoop = shouldUseAgentLoop(request, conversation, memory);
+        CodeSnapshot latestSnapshot = conversationService.getLatestSnapshot(conversationId);
+        boolean fixMode = projectMemoryService.isFixModeRequest(
+                request.getContent(), request.getSandboxErrors(), latestSnapshot);
+
+        boolean useAgentLoop = !fixMode && shouldUseAgentLoop(request, conversation, memory);
         int maxIterations = resolveMaxIterations(request, useAgentLoop);
 
         StringBuilder fullContent = new StringBuilder();
@@ -157,10 +162,18 @@ public class AiGenerationService {
         List<String> allChangedFiles = new ArrayList<>();
         List<String> recentChanged = new ArrayList<>();
 
-        CodeSnapshot latestSnapshot = conversationService.getLatestSnapshot(conversationId);
         String workingFiles = latestSnapshot != null ? latestSnapshot.getFiles() : null;
 
-        if (useAgentLoop && maxIterations > 1) {
+        if (fixMode) {
+            sendSseEvent(emitter, SseEvent.builder()
+                    .type("agent_step")
+                    .iteration(0)
+                    .totalIterations(1)
+                    .phaseName("修复")
+                    .phaseStatus("executing")
+                    .content("已进入修复模式，正在加载问题相关文件...")
+                    .build());
+        } else if (useAgentLoop && maxIterations > 1) {
             sendSseEvent(emitter, SseEvent.builder()
                     .type("agent_step")
                     .iteration(0)
@@ -174,7 +187,8 @@ public class AiGenerationService {
         for (int iteration = 0; iteration < maxIterations; iteration++) {
             CodeSnapshot contextSnapshot = buildWorkingSnapshot(latestSnapshot, workingFiles);
             List<Map<String, Object>> promptMessages = buildPromptMessages(
-                    conversation, request, memory, contextSnapshot, iteration, maxIterations, recentChanged);
+                    conversation, request, memory, contextSnapshot, iteration, maxIterations,
+                    recentChanged, fixMode);
 
             StringBuilder roundContent = new StringBuilder();
             callModelApiWithRetry(selectedKey, promptMessages, emitter, roundContent, totalTokens);
@@ -225,6 +239,7 @@ public class AiGenerationService {
         memory.getUserIntents().stream()
                 .filter(ui -> ui.getTurn() == turnNumber)
                 .forEach(ui -> ui.setStatus("completed"));
+        projectMemoryService.recordLastChangedFiles(memory, changedFilePaths);
         conversationService.updateProjectMemory(conversationId, projectMemoryService.serialize(memory));
 
         Message aiMsg = conversationService.saveAssistantMessage(
@@ -238,7 +253,9 @@ public class AiGenerationService {
         updateSummaryIfNeeded(conversation, request.getContent(), responseText, changedFilePaths);
 
         String turnSummary = buildTurnSummary(request.getContent(), changedFilePaths);
-        if (useAgentLoop && maxIterations > 1) {
+        if (fixMode) {
+            turnSummary += " | 修复模式";
+        } else if (useAgentLoop && maxIterations > 1) {
             turnSummary += " | 分" + maxIterations + "阶段生成";
         }
 
@@ -279,7 +296,7 @@ public class AiGenerationService {
                 conversation.getApiKeySource(), conversation.getApiKeyId(), null);
         ProjectMemory memory = projectMemoryService.load(conversation);
         List<Map<String, Object>> promptMessages = buildPromptMessages(
-                conversation, upgradeRequest, memory, latestSnapshot, 0, 1, List.of());
+                conversation, upgradeRequest, memory, latestSnapshot, 0, 1, List.of(), false);
 
         StringBuilder fullContent = new StringBuilder();
         AtomicInteger totalTokens = new AtomicInteger(0);
@@ -315,12 +332,16 @@ public class AiGenerationService {
      */
     private List<Map<String, Object>> buildPromptMessages(Conversation conversation, GenerateRequest request,
             ProjectMemory memory, CodeSnapshot snapshot, int iteration, int maxIterations,
-            List<String> recentChanged) {
+            List<String> recentChanged, boolean fixMode) {
         List<Map<String, Object>> messages = new ArrayList<>();
 
         String systemPrompt = buildSystemPrompt(
-                conversation.getGenerationMode(), request.getKnowledgeBaseIds(), iteration, maxIterations);
+                conversation.getGenerationMode(), request.getKnowledgeBaseIds(), iteration, maxIterations, fixMode);
         messages.add(Map.of("role", "system", "content", systemPrompt));
+
+        if (fixMode) {
+            messages.add(Map.of("role", "system", "content", projectMemoryService.buildFixModeInstruction()));
+        }
 
         String memoryContext = projectMemoryService.buildMemoryContext(memory);
         if (!memoryContext.isBlank()) {
@@ -332,11 +353,15 @@ public class AiGenerationService {
                     "[对话历史摘要]\n" + conversation.getContextSummary()));
         }
 
+        String sandboxErrorContext = projectMemoryService.buildSandboxErrorContext(request.getSandboxErrors());
+        if (!sandboxErrorContext.isBlank()) {
+            messages.add(Map.of("role", "system", "content", sandboxErrorContext));
+        }
+
         List<Message> recentMessages = conversationService.getRecentMessages(
                 conversation.getId(), RECENT_MESSAGES_KEEP);
         for (Message msg : recentMessages) {
             if (msg.getContent() == null) continue;
-            // assistant 消息只保留说明文字，去掉代码块以节省 token
             String content = "assistant".equals(msg.getRole())
                     ? projectMemoryService.extractExplanation(msg.getContent())
                     : msg.getContent();
@@ -346,14 +371,37 @@ public class AiGenerationService {
         }
 
         if (snapshot != null && snapshot.getFiles() != null) {
-            String codeContext = projectMemoryService.buildSelectiveCodeContext(
-                    snapshot, memory, request.getTargetFiles(), recentChanged);
+            List<String> mergedTargets = new ArrayList<>();
+            if (request.getTargetFiles() != null) mergedTargets.addAll(request.getTargetFiles());
+
+            try {
+                List<Map<String, String>> allFiles = objectMapper.readValue(
+                        snapshot.getFiles(), new TypeReference<List<Map<String, String>>>() {});
+                List<String> inferred = projectMemoryService.resolveRelevantFiles(
+                        request.getContent(),
+                        request.getSandboxErrors() != null ? request.getSandboxErrors() : List.of(),
+                        allFiles);
+                mergedTargets.addAll(inferred);
+            } catch (Exception ignored) {
+            }
+
+            CodeContextOptions contextOptions = CodeContextOptions.builder()
+                    .fixMode(fixMode)
+                    .userContent(request.getContent())
+                    .targetFiles(mergedTargets)
+                    .recentlyChanged(recentChanged)
+                    .lastChangedFiles(memory.getLastChangedFiles() != null ? memory.getLastChangedFiles() : List.of())
+                    .sandboxErrors(request.getSandboxErrors() != null ? request.getSandboxErrors() : List.of())
+                    .maxFullFiles(fixMode ? 15 : 10)
+                    .build();
+
+            String codeContext = projectMemoryService.buildSelectiveCodeContext(snapshot, memory, contextOptions);
             if (!codeContext.isBlank()) {
                 messages.add(Map.of("role", "system", "content", codeContext));
             }
         }
 
-        if (iteration > 0 && maxIterations > 1) {
+        if (iteration > 0 && maxIterations > 1 && !fixMode) {
             messages.add(Map.of("role", "system", "content", buildContinueInstruction(memory, iteration, maxIterations)));
         }
 
@@ -385,7 +433,7 @@ public class AiGenerationService {
      * 构建系统Prompt - 详细约束项目结构、命名规范、输出格式、Agent Loop 分阶段协议
      */
     private String buildSystemPrompt(String generationMode, List<Long> knowledgeBaseIds,
-            int iteration, int maxIterations) {
+            int iteration, int maxIterations, boolean fixMode) {
         StringBuilder sb = new StringBuilder();
 
         // ======= 角色定义 =======
@@ -399,7 +447,7 @@ public class AiGenerationService {
         sb.append("- **先总结再输出**：回答时先用自然语言简要说明你做了什么修改、为什么这样改，然后再输出代码。\n\n");
 
         // ======= Agent Loop 分阶段生成协议 =======
-        if (maxIterations > 1) {
+        if (maxIterations > 1 && !fixMode) {
             sb.append("# Agent Loop 分阶段生成（重要）\n");
             sb.append("当需求涉及多个页面/模块/复杂功能时，你必须分阶段生成，每轮只完成一个阶段。\n\n");
             if (iteration == 0) {
@@ -947,6 +995,11 @@ public class AiGenerationService {
     // ==================== Agent Loop 辅助 ====================
 
     private boolean shouldUseAgentLoop(GenerateRequest request, Conversation conversation, ProjectMemory memory) {
+        if (projectMemoryService.isFixModeRequest(
+                request.getContent(), request.getSandboxErrors(),
+                conversationService.getLatestSnapshot(conversation.getId()))) {
+            return false;
+        }
         if (Boolean.FALSE.equals(request.getAgentLoopEnabled())) return false;
         if (!agentLoopEnabled && !Boolean.TRUE.equals(request.getAgentLoopEnabled())) return false;
         if (Boolean.TRUE.equals(request.getAgentLoopEnabled())) return true;

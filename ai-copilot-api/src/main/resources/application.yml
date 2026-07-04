@@ -74,6 +74,8 @@ ai:
     enabled: true
     max-iterations: 6
     auto-detect-min-chars: 150
+    fix-mode-max-files: 15
+    small-project-file-threshold: 12
 
 logging:
   level:

@@ -29,9 +29,12 @@ public class ProjectMemory {
     /** 关键技术决策 */
     @Builder.Default
     private List<String> keyDecisions = new ArrayList<>();
-    /** 用户意图历史（压缩后） */
+    /** 用户意图历史 */
     @Builder.Default
     private List<UserIntent> userIntents = new ArrayList<>();
+    /** 上一轮变更的文件路径（反馈修复时优先加载） */
+    @Builder.Default
+    private List<String> lastChangedFiles = new ArrayList<>();
 
     @Data
     @Builder

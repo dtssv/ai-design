@@ -7,10 +7,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
 import java.util.stream.Collectors;
 
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import com.aicopilot.api.dto.ai.CodeContextOptions;
 import com.aicopilot.api.dto.ai.ProjectMemory;
 import com.aicopilot.api.entity.CodeSnapshot;
 import com.aicopilot.api.entity.Conversation;
@@ -30,16 +35,40 @@ public class ProjectMemoryService {
 
     private final ObjectMapper objectMapper;
 
+    @Value("${ai.agent-loop.fix-mode-max-files:15}")
+    private int fixModeMaxFiles;
+
+    @Value("${ai.agent-loop.small-project-file-threshold:12}")
+    private int smallProjectFileThreshold;
+
     private static final String PLAN_START = "<<<AI_GENERATION_PLAN>>>";
     private static final String PLAN_END = "<<<END_AI_GENERATION_PLAN>>>";
     private static final String PHASE_STATUS_START = "<<<AI_PHASE_STATUS>>>";
     private static final String PHASE_STATUS_END = "<<<END_AI_PHASE_STATUS>>>";
     private static final String COMPLETE_MARKER = "<<<AI_GENERATION_COMPLETE>>>";
 
-    /** 注入完整内容的文件数上限 */
+    /** 注入完整内容的文件数上限（生成模式） */
     private static final int MAX_FULL_FILES = 10;
     /** 单文件内容字符上限 */
     private static final int MAX_FILE_CHARS = 6000;
+    /** 用户意图最大保留字符数 */
+    private static final int MAX_INTENT_CHARS = 2000;
+
+    /** 修复模式关键词 */
+    private static final String[] FIX_KEYWORDS = {
+            "修复", "报错", "错误", "bug", "不对", "不符合", "有问题", "没反应", "不工作", "失效",
+            "异常", "崩溃", "白屏", "无法", "不能", "失败", "fix", "error", "broken", "issue",
+            "unexpected", "wrong", "not working", "doesn't work"
+    };
+
+    private static final Pattern FILE_PATH_PATTERN = Pattern.compile(
+            "(?:src/)?[\\w./-]+\\.(?:tsx|ts|jsx|js|vue|css|html|json)", Pattern.CASE_INSENSITIVE);
+    private static final Pattern ERROR_FILE_PATTERN = Pattern.compile(
+            "\\[([^\\]]+\\.(?:tsx|ts|jsx|js|vue|css|html))\\]|at\\s+([^:(]+\\.(?:tsx|ts|jsx|js|vue))(?::\\d+)?",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern IMPORT_PATTERN = Pattern.compile(
+            "(?:import\\s+[^'\"]+from\\s+|require\\s*\\(\\s*)['\"]([^'\"]+)['\"]",
+            Pattern.MULTILINE);
 
     public ProjectMemory load(Conversation conversation) {
         if (conversation.getProjectMemory() == null || conversation.getProjectMemory().isBlank()) {
@@ -169,17 +198,77 @@ public class ProjectMemoryService {
     }
 
     public void recordUserIntent(ProjectMemory memory, int turn, String userContent) {
-        String intent = userContent.length() > 120 ? userContent.substring(0, 120) + "..." : userContent;
+        String intent = userContent;
+        if (intent != null && intent.length() > MAX_INTENT_CHARS) {
+            intent = intent.substring(0, MAX_INTENT_CHARS) + "...";
+        }
         memory.getUserIntents().add(ProjectMemory.UserIntent.builder()
                 .turn(turn)
-                .intent(intent)
+                .intent(intent != null ? intent : "")
                 .status("in_progress")
                 .build());
-        // 保留最近 10 条意图
         if (memory.getUserIntents().size() > 10) {
             memory.setUserIntents(new ArrayList<>(memory.getUserIntents().subList(
                     memory.getUserIntents().size() - 10, memory.getUserIntents().size())));
         }
+    }
+
+    public void recordLastChangedFiles(ProjectMemory memory, List<String> changedFiles) {
+        if (changedFiles == null || changedFiles.isEmpty()) return;
+        memory.setLastChangedFiles(new ArrayList<>(changedFiles));
+    }
+
+    /**
+     * 判断是否为反馈修复模式（禁用 Agent Loop，扩大文件注入）
+     */
+    public boolean isFixModeRequest(String userContent, List<String> sandboxErrors,
+            CodeSnapshot snapshot) {
+        if (sandboxErrors != null && !sandboxErrors.isEmpty()) return true;
+        if (userContent == null || userContent.isBlank()) return false;
+        String lower = userContent.toLowerCase();
+        for (String kw : FIX_KEYWORDS) {
+            if (lower.contains(kw)) return true;
+        }
+        // 已有代码快照 + 短反馈 → 倾向修复模式
+        if (snapshot != null && snapshot.getFiles() != null && userContent.length() < 300) {
+            try {
+                List<?> files = objectMapper.readValue(snapshot.getFiles(), List.class);
+                if (!files.isEmpty()) return true;
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
+    }
+
+    /**
+     * 构建沙箱错误上下文
+     */
+    public String buildSandboxErrorContext(List<String> sandboxErrors) {
+        if (sandboxErrors == null || sandboxErrors.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        sb.append("[沙箱预览错误 — 用户反馈前自动采集]\n");
+        sb.append("以下错误来自浏览器沙箱预览，请优先修复这些问题：\n\n");
+        int i = 1;
+        for (String err : sandboxErrors) {
+            if (err == null || err.isBlank()) continue;
+            String trimmed = err.length() > 800 ? err.substring(0, 800) + "..." : err;
+            sb.append(i++).append(". ").append(trimmed).append("\n\n");
+        }
+        return sb.toString();
+    }
+
+    /**
+     * 构建修复模式专用指令
+     */
+    public String buildFixModeInstruction() {
+        return """
+                [修复模式]
+                这是一次针对已有代码的问题修复，不是新功能开发。请：
+                1. 仔细阅读沙箱错误信息和用户反馈
+                2. 只修改与问题相关的文件，保持其他文件不变
+                3. 修复后简要说明根因和修改内容
+                4. 不要重新规划或分阶段生成
+                """;
     }
 
     public boolean hasPlan(ProjectMemory memory) {
@@ -253,8 +342,17 @@ public class ProjectMemoryService {
         if (!memory.getUserIntents().isEmpty()) {
             sb.append("\n## 用户需求历史\n");
             for (ProjectMemory.UserIntent ui : memory.getUserIntents()) {
-                sb.append("- [").append(ui.getStatus()).append("] ").append(ui.getIntent()).append("\n");
+                sb.append("- [").append(ui.getStatus()).append("] ");
+                String intent = ui.getIntent();
+                if (intent != null && intent.length() > 200) {
+                    intent = intent.substring(0, 200) + "...";
+                }
+                sb.append(intent).append("\n");
             }
+        }
+        if (memory.getLastChangedFiles() != null && !memory.getLastChangedFiles().isEmpty()) {
+            sb.append("\n## 上轮变更文件\n");
+            sb.append(String.join(", ", memory.getLastChangedFiles())).append("\n");
         }
         return sb.toString();
     }
@@ -263,19 +361,30 @@ public class ProjectMemoryService {
      * 智能选择需要注入完整内容的文件（控制 token）
      */
     public String buildSelectiveCodeContext(CodeSnapshot snapshot, ProjectMemory memory,
-            List<String> targetFiles, List<String> recentlyChanged) {
+            CodeContextOptions options) {
         if (snapshot == null || snapshot.getFiles() == null) return "";
+        if (options == null) {
+            options = CodeContextOptions.builder().build();
+        }
         try {
             List<Map<String, String>> allFiles = objectMapper.readValue(
                     snapshot.getFiles(), new TypeReference<List<Map<String, String>>>() {});
 
-            Set<String> fullContentPaths = selectFullContentPaths(allFiles, memory, targetFiles, recentlyChanged);
+            int maxFiles = options.isFixMode() ? fixModeMaxFiles : options.getMaxFullFiles();
+            if (options.isFixMode() && options.getMaxFullFiles() > 0) {
+                maxFiles = Math.max(maxFiles, options.getMaxFullFiles());
+            }
+
+            Set<String> fullContentPaths = selectFullContentPaths(allFiles, memory, options, maxFiles);
 
             StringBuilder sb = new StringBuilder();
             sb.append("[当前项目代码快照 v").append(snapshot.getVersion()).append("]\n");
+            if (options.isFixMode()) {
+                sb.append("（修复模式：已优先加载问题相关文件）\n");
+            }
 
             if (fullContentPaths.size() < allFiles.size()) {
-                sb.append("（以下仅展示 ").append(fullContentPaths.size())
+                sb.append("（以下展示 ").append(fullContentPaths.size())
                         .append("/").append(allFiles.size())
                         .append(" 个相关文件的完整内容，其余见项目记忆文件索引）\n\n");
             } else {
@@ -286,8 +395,9 @@ public class ProjectMemoryService {
                 String path = file.get("path");
                 if (fullContentPaths.contains(path)) {
                     String content = file.get("content");
-                    if (content != null && content.length() > MAX_FILE_CHARS) {
-                        content = content.substring(0, MAX_FILE_CHARS) + "\n// ... (内容已截断，完整版在快照中)";
+                    int maxChars = options.isFixMode() ? MAX_FILE_CHARS * 2 : MAX_FILE_CHARS;
+                    if (content != null && content.length() > maxChars) {
+                        content = content.substring(0, maxChars) + "\n// ... (内容已截断，完整版在快照中)";
                     }
                     sb.append("### ").append(path).append("\n");
                     sb.append("```").append(file.getOrDefault("language", "")).append("\n");
@@ -298,6 +408,77 @@ public class ProjectMemoryService {
         } catch (Exception e) {
             return "[当前项目代码快照]\n" + snapshot.getFiles();
         }
+    }
+
+    /** @deprecated 使用 {@link #buildSelectiveCodeContext(CodeSnapshot, ProjectMemory, CodeContextOptions)} */
+    public String buildSelectiveCodeContext(CodeSnapshot snapshot, ProjectMemory memory,
+            List<String> targetFiles, List<String> recentlyChanged) {
+        return buildSelectiveCodeContext(snapshot, memory, CodeContextOptions.builder()
+                .targetFiles(targetFiles != null ? targetFiles : List.of())
+                .recentlyChanged(recentlyChanged != null ? recentlyChanged : List.of())
+                .lastChangedFiles(memory.getLastChangedFiles() != null ? memory.getLastChangedFiles() : List.of())
+                .build());
+    }
+
+    /**
+     * 从用户消息和沙箱错误中解析提及/相关的文件路径
+     */
+    public List<String> resolveRelevantFiles(String userContent, List<String> sandboxErrors,
+            List<Map<String, String>> allFiles) {
+        Set<String> mentioned = new LinkedHashSet<>();
+        Map<String, String> pathByLower = new HashMap<>();
+        Map<String, String> nameToPath = new HashMap<>();
+        for (Map<String, String> f : allFiles) {
+            String path = f.get("path");
+            pathByLower.put(path.toLowerCase(), path);
+            String fileName = path.contains("/") ? path.substring(path.lastIndexOf('/') + 1) : path;
+            nameToPath.putIfAbsent(fileName.toLowerCase(), path);
+        }
+
+        if (userContent != null) {
+            Matcher m = FILE_PATH_PATTERN.matcher(userContent);
+            while (m.find()) {
+                matchFileRef(m.group(), pathByLower, nameToPath, mentioned);
+            }
+        }
+        if (sandboxErrors != null) {
+            for (String err : sandboxErrors) {
+                if (err == null) continue;
+                Matcher m = ERROR_FILE_PATTERN.matcher(err);
+                while (m.find()) {
+                    String ref = m.group(1) != null ? m.group(1) : m.group(2);
+                    if (ref != null) matchFileRef(ref, pathByLower, nameToPath, mentioned);
+                }
+                Matcher m2 = FILE_PATH_PATTERN.matcher(err);
+                while (m2.find()) {
+                    matchFileRef(m2.group(), pathByLower, nameToPath, mentioned);
+                }
+            }
+        }
+        return new ArrayList<>(mentioned);
+    }
+
+    /**
+     * 解析文件的本地 import 依赖（一层）
+     */
+    public Set<String> resolveImportDependencies(String filePath, List<Map<String, String>> allFiles) {
+        Set<String> deps = new LinkedHashSet<>();
+        Map<String, Map<String, String>> byPath = new HashMap<>();
+        for (Map<String, String> f : allFiles) {
+            byPath.put(f.get("path"), f);
+        }
+        Map<String, String> file = byPath.get(filePath);
+        if (file == null) return deps;
+
+        String content = file.getOrDefault("content", "");
+        Matcher m = IMPORT_PATTERN.matcher(content);
+        while (m.find()) {
+            String ref = m.group(1);
+            if (ref == null || ref.startsWith("http")) continue;
+            String resolved = resolveImportPath(filePath, ref, allFiles);
+            if (resolved != null) deps.add(resolved);
+        }
+        return deps;
     }
 
     /**
@@ -342,11 +523,31 @@ public class ProjectMemoryService {
     // ==================== 内部工具 ====================
 
     private Set<String> selectFullContentPaths(List<Map<String, String>> allFiles,
-            ProjectMemory memory, List<String> targetFiles, List<String> recentlyChanged) {
+            ProjectMemory memory, CodeContextOptions options, int maxFiles) {
         Set<String> paths = new LinkedHashSet<>();
+        int smallThreshold = options.isFixMode()
+                ? (options.getSmallProjectThreshold() > 0 ? options.getSmallProjectThreshold() : smallProjectFileThreshold)
+                : 0;
+
+        // 修复模式 + 小项目 → 注入全部文件
+        if (options.isFixMode() && allFiles.size() <= smallThreshold) {
+            for (Map<String, String> f : allFiles) {
+                paths.add(f.get("path"));
+            }
+            return paths;
+        }
+
         Set<String> entryPatterns = Set.of("index.html", "main.tsx", "main.jsx", "App.tsx", "App.jsx", "app.js", "index.ts");
 
-        // 1. 入口文件
+        // 1. 用户消息/沙箱错误中提及的文件 + 一层依赖
+        List<String> relevant = resolveRelevantFiles(
+                options.getUserContent(), options.getSandboxErrors(), allFiles);
+        paths.addAll(relevant);
+        for (String rel : new ArrayList<>(relevant)) {
+            paths.addAll(resolveImportDependencies(rel, allFiles));
+        }
+
+        // 2. 入口文件
         for (Map<String, String> f : allFiles) {
             String name = f.get("path");
             for (String entry : entryPatterns) {
@@ -354,25 +555,93 @@ public class ProjectMemoryService {
             }
         }
 
-        // 2. 当前阶段目标文件
-        ProjectMemory.Phase current = getCurrentPhase(memory);
-        if (current != null && current.getFiles() != null) {
-            paths.addAll(current.getFiles());
+        // 3. 当前阶段目标文件（生成模式）
+        if (!options.isFixMode()) {
+            ProjectMemory.Phase current = getCurrentPhase(memory);
+            if (current != null && current.getFiles() != null) {
+                paths.addAll(current.getFiles());
+            }
         }
 
-        // 3. 用户指定文件
-        if (targetFiles != null) paths.addAll(targetFiles);
+        // 4. 用户指定 + 上轮变更 + 当次变更
+        if (options.getTargetFiles() != null) paths.addAll(options.getTargetFiles());
+        if (memory.getLastChangedFiles() != null) paths.addAll(memory.getLastChangedFiles());
+        if (options.getLastChangedFiles() != null) paths.addAll(options.getLastChangedFiles());
+        if (options.getRecentlyChanged() != null) paths.addAll(options.getRecentlyChanged());
 
-        // 4. 最近变更文件
-        if (recentlyChanged != null) paths.addAll(recentlyChanged);
+        // 5. 修复模式：上轮变更文件的依赖
+        if (options.isFixMode() && memory.getLastChangedFiles() != null) {
+            for (String changed : memory.getLastChangedFiles()) {
+                paths.addAll(resolveImportDependencies(changed, allFiles));
+            }
+        }
 
-        // 5. 若仍不足，补充前 N 个文件
+        // 6. 补充至上限
         for (Map<String, String> f : allFiles) {
-            if (paths.size() >= MAX_FULL_FILES) break;
+            if (paths.size() >= maxFiles) break;
             paths.add(f.get("path"));
         }
 
         return paths;
+    }
+
+    private void matchFileRef(String ref, Map<String, String> pathByLower,
+            Map<String, String> nameToPath, Set<String> out) {
+        if (ref == null || ref.isBlank()) return;
+        String normalized = ref.replace('\\', '/').trim();
+        if (pathByLower.containsKey(normalized.toLowerCase())) {
+            out.add(pathByLower.get(normalized.toLowerCase()));
+            return;
+        }
+        String fileName = normalized.contains("/")
+                ? normalized.substring(normalized.lastIndexOf('/') + 1) : normalized;
+        if (nameToPath.containsKey(fileName.toLowerCase())) {
+            out.add(nameToPath.get(fileName.toLowerCase()));
+            return;
+        }
+        for (Map.Entry<String, String> e : pathByLower.entrySet()) {
+            if (e.getKey().endsWith("/" + fileName.toLowerCase()) || e.getKey().endsWith(fileName.toLowerCase())) {
+                out.add(e.getValue());
+                return;
+            }
+        }
+    }
+
+    private String resolveImportPath(String fromPath, String ref, List<Map<String, String>> allFiles) {
+        Set<String> candidates = new LinkedHashSet<>();
+        if (ref.startsWith("@/")) {
+            candidates.add("src/" + ref.substring(2));
+        } else if (ref.startsWith("./") || ref.startsWith("../")) {
+            String base = fromPath.contains("/") ? fromPath.substring(0, fromPath.lastIndexOf('/')) : "";
+            for (String part : ref.split("/")) {
+                if (".".equals(part)) continue;
+                if ("..".equals(part)) {
+                    if (base.contains("/")) base = base.substring(0, base.lastIndexOf('/'));
+                    else base = "";
+                } else {
+                    base = base.isEmpty() ? part : base + "/" + part;
+                }
+            }
+            candidates.add(base);
+        } else if (ref.startsWith("src/")) {
+            candidates.add(ref);
+        } else {
+            candidates.add(ref);
+            candidates.add("src/" + ref);
+        }
+
+        String[] exts = {".tsx", ".ts", ".jsx", ".js", ".vue", ".css", ".json", ""};
+        for (Map<String, String> f : allFiles) {
+            String path = f.get("path");
+            for (String c : candidates) {
+                for (String ext : exts) {
+                    if (path.equals(c + ext) || path.equals(c) || path.endsWith("/" + c + ext)) {
+                        return path;
+                    }
+                }
+            }
+        }
+        return null;
     }
 
     private String buildFileSummary(String path, String content, String lang) {
