@@ -67,6 +67,10 @@ minio:
 
 ai:
   default-model: gpt-4
+  models:
+    fast: gemini-2.0-flash
+    multimodal: gemini-2.0-flash
+    premium: gpt-4o
   api-key-pool:
     retry-count: 3
     timeout-seconds: 300

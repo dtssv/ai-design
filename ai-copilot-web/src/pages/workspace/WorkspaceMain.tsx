@@ -65,11 +65,11 @@ export default function WorkspaceMain() {
     const {
         conversations, currentConversation, messages, snapshots,
         currentSnapshotId, currentFiles, selectedFilePath,
-        generationOptions, visibleKnowledgeBases,
+        visibleKnowledgeBases,
         fetchConversations, setCurrentConversation, fetchMessages,
         addMessage, fetchSnapshots, loadSnapshot, setSelectedFilePath,
         updateFileContent, saveSnapshotFiles,
-        fetchGenerationOptions, fetchVisibleKnowledgeBases,
+        fetchVisibleKnowledgeBases,
     } = useWorkspaceStore();
 
     const [input, setInput] = useState('');
@@ -95,11 +95,6 @@ export default function WorkspaceMain() {
     // ========== 流式解析出的代码文件（实时） ==========
     const [streamFiles, setStreamFiles] = useState<CodeFile[]>([]);
 
-    // ========== Key / 模型选择 ==========
-    const [apiKeySource, setApiKeySource] = useState<'platform' | 'personal' | 'team'>('platform');
-    const [selectedKeyId, setSelectedKeyId] = useState<number | null>(null);
-    const [selectedModel, setSelectedModel] = useState<string>('');
-
     // ========== 附件上传 ==========
     const [attachments, setAttachments] = useState<Attachment[]>([]);
     const [uploading, setUploading] = useState(false);
@@ -112,7 +107,7 @@ export default function WorkspaceMain() {
     const [kbFilter, setKbFilter] = useState<'all' | 'personal' | 'team' | 'public'>('all');
 
     useEffect(() => { if (id) fetchConversations(Number(id)); }, [id]);
-    useEffect(() => { fetchGenerationOptions(); fetchVisibleKnowledgeBases(); }, []);
+    useEffect(() => { fetchVisibleKnowledgeBases(); }, []);
     useEffect(() => {
         if (currentConversation) { fetchMessages(currentConversation.id); fetchSnapshots(currentConversation.id); }
     }, [currentConversation?.id]);
@@ -127,18 +122,6 @@ export default function WorkspaceMain() {
             setStreamFiles(parsed);
         }
     }, [streamText]);
-
-    const availableModels = useMemo(() => {
-        if (!generationOptions) return [];
-        if (apiKeySource === 'platform') {
-            return generationOptions.platformModels.map(m => ({ label: `${m.provider} / ${m.modelName}`, value: m.modelName }));
-        }
-        const keys = apiKeySource === 'personal' ? generationOptions.personalKeys : generationOptions.teamKeys;
-        const key = keys.find(k => k.id === selectedKeyId);
-        return key ? [{ label: `${key.provider} / ${key.modelName}`, value: key.modelName }] : [];
-    }, [generationOptions, apiKeySource, selectedKeyId]);
-
-    useEffect(() => { setSelectedKeyId(null); setSelectedModel(''); }, [apiKeySource]);
 
     const filteredKbs = useMemo(() => {
         if (kbFilter === 'all') return visibleKnowledgeBases;
@@ -177,10 +160,6 @@ export default function WorkspaceMain() {
         }
         const convId = conv!.id;
 
-        if (apiKeySource !== 'platform' || selectedKeyId) {
-            await request.put(`/conversations/${convId}/api-key`, { api_key_source: apiKeySource, api_key_id: selectedKeyId });
-        }
-
         const imageUrls = attachments.filter(a => a.type === 'image').map(a => a.url);
         const fileUrls = attachments.filter(a => a.type === 'file').map(a => a.url);
         const userMsg = { id: Date.now(), conversationId: convId, role: 'user' as const, content: input, createdAt: new Date().toISOString() };
@@ -192,7 +171,6 @@ export default function WorkspaceMain() {
             `/conversations/${convId}/generate`,
             {
                 content: input,
-                modelName: selectedModel || undefined,
                 imageUrls: imageUrls.length ? imageUrls : undefined,
                 fileUrls: fileUrls.length ? fileUrls : undefined,
                 knowledgeBaseIds: selectedKbIds.length ? selectedKbIds : undefined,
@@ -221,8 +199,8 @@ export default function WorkspaceMain() {
                 else if (event.type === 'done') {
                     addMessage({
                         id: event.messageId || Date.now() + 1, conversationId: convId, role: 'assistant',
-                        content: fullText, codeSnapshotId: event.snapshotId, tokenUsage: event.tokenUsage,
-                        modelUsed: event.model, createdAt: new Date().toISOString(),
+                        content: fullText, codeSnapshotId: event.snapshotId,
+                        createdAt: new Date().toISOString(),
                     });
                     setStreamText(''); setGenerating(false); setStreamFiles([]); setAgentSteps([]);
                     fetchSnapshots(convId).then(() => { if (event.snapshotId) loadSnapshot(event.snapshotId); });
@@ -231,7 +209,7 @@ export default function WorkspaceMain() {
             () => setGenerating(false),
             () => setGenerating(false),
         );
-    }, [input, generating, currentConversation, id, apiKeySource, selectedKeyId, selectedModel, attachments, selectedKbIds]);
+    }, [input, generating, currentConversation, id, attachments, selectedKbIds]);
 
     const handleKeyDown = (e: React.KeyboardEvent) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); handleSend(); } };
 
@@ -304,8 +282,6 @@ export default function WorkspaceMain() {
                         role: 'assistant',
                         content: fullText,
                         codeSnapshotId: event.snapshotId,
-                        tokenUsage: event.tokenUsage,
-                        modelUsed: event.model,
                         createdAt: new Date().toISOString(),
                     });
                     setStreamText('');
@@ -455,27 +431,6 @@ export default function WorkspaceMain() {
                 {/* 输入区 */}
                 <div className={styles.chatInputWrapper}>
                     <div className={styles.optionsBar}>
-                        <select className={styles.optionSelect} value={apiKeySource} onChange={e => setApiKeySource(e.target.value as any)}>
-                            <option value="platform">默认套餐</option><option value="personal">个人 Key</option><option value="team">团队 Key</option>
-                        </select>
-                        {apiKeySource === 'personal' && generationOptions && (
-                            <select className={styles.optionSelect} value={selectedKeyId ?? ''} onChange={e => { setSelectedKeyId(Number(e.target.value) || null); setSelectedModel(''); }}>
-                                <option value="">选择 Key</option>
-                                {generationOptions.personalKeys.map(k => <option key={k.id} value={k.id}>{k.name} ({k.provider}/{k.modelName})</option>)}
-                            </select>
-                        )}
-                        {apiKeySource === 'team' && generationOptions && (
-                            <select className={styles.optionSelect} value={selectedKeyId ?? ''} onChange={e => { setSelectedKeyId(Number(e.target.value) || null); setSelectedModel(''); }}>
-                                <option value="">选择 Key</option>
-                                {generationOptions.teamKeys.map(k => <option key={k.id} value={k.id}>{k.teamName} - {k.name} ({k.modelName})</option>)}
-                            </select>
-                        )}
-                        {availableModels.length > 0 && (
-                            <select className={styles.optionSelect} value={selectedModel} onChange={e => setSelectedModel(e.target.value)}>
-                                <option value="">默认模型</option>
-                                {availableModels.map(m => <option key={m.value} value={m.value}>{m.label}</option>)}
-                            </select>
-                        )}
                         <div className={styles.optionSpacer} />
                         <button className={`${styles.iconBtn} ${selectedKbIds.length > 0 ? styles.iconBtnActive : ''}`}
                             title="选择知识库" onClick={() => setShowKbPicker(!showKbPicker)}>
@@ -524,7 +479,6 @@ export default function WorkspaceMain() {
                                             {kb.description && <div className={styles.kbDesc}>{kb.description}</div>}
                                             <div className={styles.kbMeta}>
                                                 <span>创建人: {kb.ownerName}</span>
-                                                <span>使用 {kb.usageCount ?? 0} 次</span>
                                             </div>
                                         </div>
                                     </label>
