@@ -306,7 +306,10 @@ INSERT INTO system_configs (config_key, config_value, description) VALUES
 ('max_workspace_per_user', '10', '用户最大工作区数量'),
 ('max_team_members', '50', '团队最大成员数'),
 ('file_upload_max_size', '10', '文件上传限制(MB)'),
-('sandbox_timeout', '30', '沙箱超时时间(秒)');
+('sandbox_timeout', '30', '沙箱超时时间(秒)'),
+('ai_model_fast', 'gemini-2.0-flash', '快速模型（简单任务）'),
+('ai_model_multimodal', 'gemini-2.0-flash', '多模态模型（图片/视频）'),
+('ai_model_premium', 'gpt-4o', '高端模型（复杂任务）');
 
 INSERT INTO quota_configs (name, type, target_type, monthly_token_limit, price, description) VALUES
 ('免费版', 'free', 'default', 100000, 0, '每月10万token免费额度'),

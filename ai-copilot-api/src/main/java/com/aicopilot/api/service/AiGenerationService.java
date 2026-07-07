@@ -19,6 +19,7 @@ import com.aicopilot.api.common.exception.BizException;
 import com.aicopilot.api.common.result.ResultCode;
 import com.aicopilot.api.dto.ai.CodeContextOptions;
 import com.aicopilot.api.dto.ai.GenerateRequest;
+import com.aicopilot.api.dto.ai.ModelSelectionResult;
 import com.aicopilot.api.dto.ai.ProjectMemory;
 import com.aicopilot.api.dto.ai.SseEvent;
 import com.aicopilot.api.entity.ApiKey;
@@ -62,6 +63,7 @@ public class AiGenerationService {
     private final KnowledgeBaseService knowledgeBaseService;
     private final UsageRecordService usageRecordService;
     private final ProjectMemoryService projectMemoryService;
+    private final ModelSelectionService modelSelectionService;
     private final ObjectMapper objectMapper;
 
     @Value("${ai.api-key-pool.retry-count:3}")
@@ -143,9 +145,6 @@ public class AiGenerationService {
         String attachmentsJson = buildAttachmentsJson(request);
         conversationService.saveUserMessage(conversationId, request.getContent(), attachmentsJson);
 
-        ApiKey selectedKey = apiKeyPoolService.selectKey(
-                conversation.getApiKeySource(), conversation.getApiKeyId(), request.getModelName());
-
         ProjectMemory memory = projectMemoryService.load(conversation);
         int turnNumber = conversationService.getMessages(conversationId).size();
         projectMemoryService.recordUserIntent(memory, turnNumber, request.getContent());
@@ -156,6 +155,12 @@ public class AiGenerationService {
 
         boolean useAgentLoop = !fixMode && shouldUseAgentLoop(request, conversation, memory);
         int maxIterations = resolveMaxIterations(request, useAgentLoop);
+
+        ModelSelectionResult modelSelection = modelSelectionService.select(
+                request, conversation, latestSnapshot, fixMode, useAgentLoop);
+        ApiKey selectedKey = apiKeyPoolService.selectKey(
+                "platform", null, modelSelection.getModelName());
+        log.info("自动选择模型 tier={}, model={}", modelSelection.getTier(), modelSelection.getModelName());
 
         StringBuilder fullContent = new StringBuilder();
         AtomicInteger totalTokens = new AtomicInteger(0);
@@ -188,7 +193,7 @@ public class AiGenerationService {
             CodeSnapshot contextSnapshot = buildWorkingSnapshot(latestSnapshot, workingFiles);
             List<Map<String, Object>> promptMessages = buildPromptMessages(
                     conversation, request, memory, contextSnapshot, iteration, maxIterations,
-                    recentChanged, fixMode);
+                    recentChanged, fixMode, modelSelection);
 
             StringBuilder roundContent = new StringBuilder();
             callModelApiWithRetry(selectedKey, promptMessages, emitter, roundContent, totalTokens);
@@ -265,8 +270,6 @@ public class AiGenerationService {
                 .messageId(aiMsg.getId())
                 .snapshotId(newSnapshot != null ? newSnapshot.getId() : null)
                 .snapshotVersion(newSnapshot != null ? newSnapshot.getVersion() : null)
-                .model(selectedKey.getModelName())
-                .tokenUsage(totalTokens.get())
                 .changedFiles(changedFilePaths)
                 .summary(turnSummary)
                 .build());
@@ -292,11 +295,13 @@ public class AiGenerationService {
                         "要求：保持UI设计和交互不变，拆分为组件化结构，添加TypeScript类型。\n" +
                         "当前原型文件：\n" + prototypeFiles);
 
+        ModelSelectionResult modelSelection = modelSelectionService.select(
+                upgradeRequest, conversation, latestSnapshot, false, true);
         ApiKey selectedKey = apiKeyPoolService.selectKey(
-                conversation.getApiKeySource(), conversation.getApiKeyId(), null);
+                "platform", null, modelSelection.getModelName());
         ProjectMemory memory = projectMemoryService.load(conversation);
         List<Map<String, Object>> promptMessages = buildPromptMessages(
-                conversation, upgradeRequest, memory, latestSnapshot, 0, 1, List.of(), false);
+                conversation, upgradeRequest, memory, latestSnapshot, 0, 1, List.of(), false, modelSelection);
 
         StringBuilder fullContent = new StringBuilder();
         AtomicInteger totalTokens = new AtomicInteger(0);
@@ -318,8 +323,6 @@ public class AiGenerationService {
                 .messageId(aiMsg.getId())
                 .snapshotId(newSnapshot != null ? newSnapshot.getId() : null)
                 .snapshotVersion(newSnapshot != null ? newSnapshot.getVersion() : null)
-                .model(selectedKey.getModelName())
-                .tokenUsage(totalTokens.get())
                 .summary("原型已转换为React+TypeScript开发模式代码")
                 .build());
         emitter.complete();
@@ -332,7 +335,7 @@ public class AiGenerationService {
      */
     private List<Map<String, Object>> buildPromptMessages(Conversation conversation, GenerateRequest request,
             ProjectMemory memory, CodeSnapshot snapshot, int iteration, int maxIterations,
-            List<String> recentChanged, boolean fixMode) {
+            List<String> recentChanged, boolean fixMode, ModelSelectionResult modelSelection) {
         List<Map<String, Object>> messages = new ArrayList<>();
 
         String systemPrompt = buildSystemPrompt(
@@ -397,7 +400,7 @@ public class AiGenerationService {
             messages.add(Map.of("role", "system", "content", buildContinueInstruction(memory, iteration, maxIterations)));
         }
 
-        messages.add(buildUserMessage(request));
+        messages.add(buildUserMessage(request, modelSelection));
         return messages;
     }
 
@@ -608,30 +611,40 @@ public class AiGenerationService {
     }
 
     /**
-     * 构建用户消息（支持多模态：文本 + 图片）
+     * 构建用户消息（支持多模态：文本 + 图片 + 视频说明，附件文本已预提取）
      */
-    private Map<String, Object> buildUserMessage(GenerateRequest request) {
+    private Map<String, Object> buildUserMessage(GenerateRequest request, ModelSelectionResult modelSelection) {
+        StringBuilder text = new StringBuilder();
+        if (request.getContent() != null) {
+            text.append(request.getContent());
+        }
+        if (modelSelection.getExtractedFileContent() != null
+                && !modelSelection.getExtractedFileContent().isBlank()) {
+            if (!text.isEmpty()) text.append("\n\n");
+            text.append("[用户上传的附件内容]\n").append(modelSelection.getExtractedFileContent());
+        }
+        if (modelSelection.getVideoUrls() != null && !modelSelection.getVideoUrls().isEmpty()) {
+            if (!text.isEmpty()) text.append("\n\n");
+            text.append("[用户上传的视频文件]\n");
+            for (String videoUrl : modelSelection.getVideoUrls()) {
+                text.append("- ").append(videoUrl).append("\n");
+            }
+        }
+
         List<String> imageUrls = request.getImageUrls();
         boolean hasImages = imageUrls != null && !imageUrls.isEmpty();
 
         if (!hasImages) {
-            // 纯文本消息
-            return Map.of("role", "user", "content", request.getContent());
+            return Map.of("role", "user", "content", text.toString());
         }
 
-        // 多模态消息：文本 + 图片（OpenAI Vision格式）
         List<Map<String, Object>> contentParts = new ArrayList<>();
-
-        // 文本部分
-        contentParts.add(Map.of("type", "text", "text", request.getContent()));
-
-        // 图片部分
+        contentParts.add(Map.of("type", "text", "text", text.toString()));
         for (String imageUrl : imageUrls) {
             contentParts.add(Map.of(
                     "type", "image_url",
                     "image_url", Map.of("url", imageUrl, "detail", "high")));
         }
-
         return Map.of("role", "user", "content", contentParts);
     }
 

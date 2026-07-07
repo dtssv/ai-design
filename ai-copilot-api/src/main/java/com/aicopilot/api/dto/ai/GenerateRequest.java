@@ -22,9 +22,6 @@ public class GenerateRequest {
     /** 引用的知识库ID列表 */
     private List<Long> knowledgeBaseIds;
 
-    /** 模型名称（可选，使用会话默认） */
-    private String modelName;
-
     /**
      * 指定要修改的文件路径列表（可选）
      * 为空时表示AI自行判断需要修改哪些文件

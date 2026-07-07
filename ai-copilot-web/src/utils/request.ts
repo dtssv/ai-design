@@ -40,8 +40,6 @@ export interface SseEventData {
     messageId?: number;
     snapshotId?: number;
     snapshotVersion?: number;
-    model?: string;
-    tokenUsage?: number;
     changedFiles?: string[];
     summary?: string;
     error?: string;
