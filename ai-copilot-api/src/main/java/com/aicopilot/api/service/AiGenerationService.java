@@ -17,7 +17,9 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import com.aicopilot.api.common.exception.BizException;
 import com.aicopilot.api.common.result.ResultCode;
+import com.aicopilot.api.dto.ai.CodeContextOptions;
 import com.aicopilot.api.dto.ai.GenerateRequest;
+import com.aicopilot.api.dto.ai.ProjectMemory;
 import com.aicopilot.api.dto.ai.SseEvent;
 import com.aicopilot.api.entity.ApiKey;
 import com.aicopilot.api.entity.CodeSnapshot;
@@ -41,11 +43,12 @@ import reactor.netty.http.client.HttpClient;
  * AI 代码生成服务（核心）
  *
  * 核心设计：
- * 1. 增量生成 - 每次对话基于最新代码快照修改，而非从零生成
- * 2. 结构化输出 - 通过 <<<AI_CODE_OUTPUT>>> JSON标记提取文件，替代脆弱的正则
- * 3. 对话摘要 - 超过阈值时压缩历史对话，避免超Token
- * 4. 多模态支持 - 图片URL作为vision输入（设计稿/截图驱动生成）
- * 5. 项目结构约束 - System Prompt 严格规定文件组织和命名规范
+ * 1. Agent Loop - 复杂需求分阶段生成，每轮完成一个阶段，避免单次输出截断
+ * 2. 项目记忆 - 结构化存储架构/阶段/文件索引，跨轮次保持上下文
+ * 3. 智能上下文 - 选择性注入文件内容，历史消息压缩为摘要
+ * 4. 增量生成 - 每次对话基于最新代码快照修改，而非从零生成
+ * 5. 结构化输出 - 通过 <<<AI_CODE_OUTPUT>>> JSON标记提取文件
+ * 6. 多模态支持 - 图片URL作为vision输入（设计稿/截图驱动生成）
  */
 @Slf4j
 @Service
@@ -58,6 +61,7 @@ public class AiGenerationService {
     private final KnowledgeEntryMapper knowledgeEntryMapper;
     private final KnowledgeBaseService knowledgeBaseService;
     private final UsageRecordService usageRecordService;
+    private final ProjectMemoryService projectMemoryService;
     private final ObjectMapper objectMapper;
 
     @Value("${ai.api-key-pool.retry-count:3}")
@@ -66,10 +70,19 @@ public class AiGenerationService {
     @Value("${ai.api-key-pool.timeout-seconds:120}")
     private int timeoutSeconds;
 
+    @Value("${ai.agent-loop.enabled:true}")
+    private boolean agentLoopEnabled;
+
+    @Value("${ai.agent-loop.max-iterations:6}")
+    private int agentLoopMaxIterations;
+
+    @Value("${ai.agent-loop.auto-detect-min-chars:150}")
+    private int agentLoopAutoDetectMinChars;
+
     /** 触发对话摘要压缩的消息数阈值 */
-    private static final int SUMMARY_THRESHOLD = 10;
+    private static final int SUMMARY_THRESHOLD = 8;
     /** 保留最近N条完整消息（不被摘要压缩） */
-    private static final int RECENT_MESSAGES_KEEP = 6;
+    private static final int RECENT_MESSAGES_KEEP = 4;
     /** 结构化输出标记 - 开始 */
     private static final String CODE_OUTPUT_START = "<<<AI_CODE_OUTPUT>>>";
     /** 结构化输出标记 - 结束 */
@@ -122,51 +135,130 @@ public class AiGenerationService {
     // ==================== 核心生成流程 ====================
 
     private void doGenerate(Long conversationId, GenerateRequest request, Long userId, SseEmitter emitter) {
-        // 1. 查询会话
         Conversation conversation = conversationService.getById(conversationId);
         if (conversation == null) {
             throw new BizException(ResultCode.DATA_NOT_FOUND);
         }
 
-        // 2. 保存用户消息（含附件信息）
         String attachmentsJson = buildAttachmentsJson(request);
         conversationService.saveUserMessage(conversationId, request.getContent(), attachmentsJson);
 
-        // 3. 选择API Key
         ApiKey selectedKey = apiKeyPoolService.selectKey(
                 conversation.getApiKeySource(), conversation.getApiKeyId(), request.getModelName());
 
-        // 4. 构建Prompt（含最新快照、摘要、多模态）
-        List<Map<String, Object>> promptMessages = buildPromptMessages(conversation, request);
+        ProjectMemory memory = projectMemoryService.load(conversation);
+        int turnNumber = conversationService.getMessages(conversationId).size();
+        projectMemoryService.recordUserIntent(memory, turnNumber, request.getContent());
 
-        // 5. 流式调用大模型（带重试）
+        CodeSnapshot latestSnapshot = conversationService.getLatestSnapshot(conversationId);
+        boolean fixMode = projectMemoryService.isFixModeRequest(
+                request.getContent(), latestSnapshot);
+
+        boolean useAgentLoop = !fixMode && shouldUseAgentLoop(request, conversation, memory);
+        int maxIterations = resolveMaxIterations(request, useAgentLoop);
+
         StringBuilder fullContent = new StringBuilder();
         AtomicInteger totalTokens = new AtomicInteger(0);
-        callModelApiWithRetry(selectedKey, promptMessages, emitter, fullContent, totalTokens);
+        List<String> allChangedFiles = new ArrayList<>();
+        List<String> recentChanged = new ArrayList<>();
 
-        // 6. 解析结构化输出 → 合并到最新快照
+        String workingFiles = latestSnapshot != null ? latestSnapshot.getFiles() : null;
+
+        if (fixMode) {
+            sendSseEvent(emitter, SseEvent.builder()
+                    .type("agent_step")
+                    .iteration(0)
+                    .totalIterations(1)
+                    .phaseName("修复")
+                    .phaseStatus("executing")
+                    .content("已进入修复模式，正在加载问题相关文件...")
+                    .build());
+        } else if (useAgentLoop && maxIterations > 1) {
+            sendSseEvent(emitter, SseEvent.builder()
+                    .type("agent_step")
+                    .iteration(0)
+                    .totalIterations(maxIterations)
+                    .phaseName("规划")
+                    .phaseStatus("planning")
+                    .content("正在分析需求并制定分阶段生成计划...")
+                    .build());
+        }
+
+        for (int iteration = 0; iteration < maxIterations; iteration++) {
+            CodeSnapshot contextSnapshot = buildWorkingSnapshot(latestSnapshot, workingFiles);
+            List<Map<String, Object>> promptMessages = buildPromptMessages(
+                    conversation, request, memory, contextSnapshot, iteration, maxIterations,
+                    recentChanged, fixMode);
+
+            StringBuilder roundContent = new StringBuilder();
+            callModelApiWithRetry(selectedKey, promptMessages, emitter, roundContent, totalTokens);
+
+            String roundText = roundContent.toString();
+            if (!roundText.isBlank()) {
+                if (!fullContent.isEmpty()) fullContent.append("\n\n---\n\n");
+                fullContent.append(roundText);
+            }
+
+            if (iteration == 0) {
+                projectMemoryService.applyPlanFromResponse(memory, roundText);
+            }
+            projectMemoryService.applyPhaseStatus(memory, roundText);
+
+            String merged = mergeCodeFiles(roundText, contextSnapshot);
+            if (merged != null) {
+                workingFiles = merged;
+            }
+            List<String> changed = extractChangedFilePaths(roundText);
+            allChangedFiles.addAll(changed);
+            recentChanged = changed;
+            projectMemoryService.updateFileIndex(memory, workingFiles);
+
+            ProjectMemory.Phase currentPhase = projectMemoryService.getCurrentPhase(memory);
+            String phaseName = currentPhase != null ? currentPhase.getName()
+                    : (iteration == 0 ? "规划" : "生成");
+            sendSseEvent(emitter, SseEvent.builder()
+                    .type("agent_step")
+                    .iteration(iteration + 1)
+                    .totalIterations(maxIterations)
+                    .phaseName(phaseName)
+                    .phaseStatus(projectMemoryService.isAllPhasesCompleted(memory) ? "completed" : "executing")
+                    .content(projectMemoryService.extractExplanation(roundText))
+                    .changedFiles(changed)
+                    .build());
+
+            if (!useAgentLoop || maxIterations == 1) break;
+            if (projectMemoryService.isGenerationComplete(roundText)) break;
+            if (iteration == 0 && !projectMemoryService.hasPlan(memory) && !isComplexRequest(request, conversation)) break;
+            if (projectMemoryService.hasPlan(memory) && projectMemoryService.isAllPhasesCompleted(memory)) break;
+            if (iteration > 0 && changed.isEmpty() && !projectMemoryService.hasPlanInResponse(roundText)) break;
+        }
+
         String responseText = fullContent.toString();
-        CodeSnapshot latestSnapshot = conversationService.getLatestSnapshot(conversationId);
-        String mergedFiles = mergeCodeFiles(responseText, latestSnapshot);
-        List<String> changedFilePaths = extractChangedFilePaths(responseText);
+        List<String> changedFilePaths = allChangedFiles.stream().distinct().collect(Collectors.toList());
 
-        // 7. 保存AI消息 + 代码快照
+        memory.getUserIntents().stream()
+                .filter(ui -> ui.getTurn() == turnNumber)
+                .forEach(ui -> ui.setStatus("completed"));
+        projectMemoryService.recordLastChangedFiles(memory, changedFilePaths);
+        conversationService.updateProjectMemory(conversationId, projectMemoryService.serialize(memory));
+
         Message aiMsg = conversationService.saveAssistantMessage(
                 conversationId, responseText,
                 selectedKey.getModelName(), totalTokens.get(),
-                conversation.getWorkspaceId(), mergedFiles, conversation.getGenerationMode());
+                conversation.getWorkspaceId(), workingFiles, conversation.getGenerationMode());
 
-        // 8. 记录用量
         apiKeyPoolService.recordKeyUsage(selectedKey.getId(), totalTokens.get());
         usageRecordService.recordUsage(userId, conversation, aiMsg, selectedKey, totalTokens.get());
 
-        // 9. 异步更新对话摘要（消息数超阈值时压缩）
-        updateSummaryIfNeeded(conversation);
+        updateSummaryIfNeeded(conversation, request.getContent(), responseText, changedFilePaths);
 
-        // 10. 生成摘要文本
         String turnSummary = buildTurnSummary(request.getContent(), changedFilePaths);
+        if (fixMode) {
+            turnSummary += " | 修复模式";
+        } else if (useAgentLoop && maxIterations > 1) {
+            turnSummary += " | 分" + maxIterations + "阶段生成";
+        }
 
-        // 11. 发送完成事件
         CodeSnapshot newSnapshot = conversationService.getLatestSnapshot(conversationId);
         sendSseEvent(emitter, SseEvent.builder()
                 .type("done")
@@ -202,7 +294,9 @@ public class AiGenerationService {
 
         ApiKey selectedKey = apiKeyPoolService.selectKey(
                 conversation.getApiKeySource(), conversation.getApiKeyId(), null);
-        List<Map<String, Object>> promptMessages = buildPromptMessages(conversation, upgradeRequest);
+        ProjectMemory memory = projectMemoryService.load(conversation);
+        List<Map<String, Object>> promptMessages = buildPromptMessages(
+                conversation, upgradeRequest, memory, latestSnapshot, 0, 1, List.of(), false);
 
         StringBuilder fullContent = new StringBuilder();
         AtomicInteger totalTokens = new AtomicInteger(0);
@@ -234,49 +328,104 @@ public class AiGenerationService {
     // ==================== Prompt 构建 ====================
 
     /**
-     * 构建完整的Prompt消息列表（支持多模态）
-     *
-     * 结构：System Prompt → [摘要] → 最近消息 → 最新快照 → 用户输入[+图片]
+     * 构建完整的Prompt消息列表（支持多模态、项目记忆、智能文件选择、Agent Loop 分阶段）
      */
-    private List<Map<String, Object>> buildPromptMessages(Conversation conversation, GenerateRequest request) {
+    private List<Map<String, Object>> buildPromptMessages(Conversation conversation, GenerateRequest request,
+            ProjectMemory memory, CodeSnapshot snapshot, int iteration, int maxIterations,
+            List<String> recentChanged, boolean fixMode) {
         List<Map<String, Object>> messages = new ArrayList<>();
 
-        // 1. System Prompt（含项目结构约束 + 输出格式 + 知识库）
-        String systemPrompt = buildSystemPrompt(conversation.getGenerationMode(), request.getKnowledgeBaseIds());
+        String systemPrompt = buildSystemPrompt(
+                conversation.getGenerationMode(), request.getKnowledgeBaseIds(), iteration, maxIterations, fixMode);
         messages.add(Map.of("role", "system", "content", systemPrompt));
 
-        // 2. 对话摘要（如果有）
+        if (fixMode) {
+            messages.add(Map.of("role", "system", "content", projectMemoryService.buildFixModeInstruction()));
+        }
+
+        String memoryContext = projectMemoryService.buildMemoryContext(memory);
+        if (!memoryContext.isBlank()) {
+            messages.add(Map.of("role", "system", "content", memoryContext));
+        }
+
         if (conversation.getContextSummary() != null && !conversation.getContextSummary().isBlank()) {
             messages.add(Map.of("role", "system", "content",
                     "[对话历史摘要]\n" + conversation.getContextSummary()));
         }
 
-        // 3. 最近的完整消息（保留最近几轮，避免全量历史超Token）
         List<Message> recentMessages = conversationService.getRecentMessages(
                 conversation.getId(), RECENT_MESSAGES_KEEP);
         for (Message msg : recentMessages) {
-            if (msg.getContent() != null) {
-                messages.add(Map.of("role", msg.getRole(), "content", msg.getContent()));
+            if (msg.getContent() == null) continue;
+            String content = "assistant".equals(msg.getRole())
+                    ? projectMemoryService.extractExplanation(msg.getContent())
+                    : msg.getContent();
+            if (!content.isBlank()) {
+                messages.add(Map.of("role", msg.getRole(), "content", content));
             }
         }
 
-        // 4. 注入最新代码快照（让AI基于现有代码增量修改）
-        CodeSnapshot latestSnapshot = conversationService.getLatestSnapshot(conversation.getId());
-        if (latestSnapshot != null && latestSnapshot.getFiles() != null) {
-            String currentCodeContext = buildCurrentCodeContext(latestSnapshot);
-            messages.add(Map.of("role", "system", "content", currentCodeContext));
+        if (snapshot != null && snapshot.getFiles() != null) {
+            List<String> mergedTargets = new ArrayList<>();
+            if (request.getTargetFiles() != null) mergedTargets.addAll(request.getTargetFiles());
+
+            try {
+                List<Map<String, String>> allFiles = objectMapper.readValue(
+                        snapshot.getFiles(), new TypeReference<List<Map<String, String>>>() {});
+                List<String> inferred = projectMemoryService.resolveRelevantFiles(
+                        request.getContent(), allFiles);
+                mergedTargets.addAll(inferred);
+            } catch (Exception ignored) {
+            }
+
+            CodeContextOptions contextOptions = CodeContextOptions.builder()
+                    .fixMode(fixMode)
+                    .userContent(request.getContent())
+                    .targetFiles(mergedTargets)
+                    .recentlyChanged(recentChanged)
+                    .lastChangedFiles(memory.getLastChangedFiles() != null ? memory.getLastChangedFiles() : List.of())
+                    .maxFullFiles(fixMode ? 15 : 10)
+                    .build();
+
+            String codeContext = projectMemoryService.buildSelectiveCodeContext(snapshot, memory, contextOptions);
+            if (!codeContext.isBlank()) {
+                messages.add(Map.of("role", "system", "content", codeContext));
+            }
         }
 
-        // 5. 用户输入（支持多模态：文本 + 图片）
-        messages.add(buildUserMessage(request));
+        if (iteration > 0 && maxIterations > 1 && !fixMode) {
+            messages.add(Map.of("role", "system", "content", buildContinueInstruction(memory, iteration, maxIterations)));
+        }
 
+        messages.add(buildUserMessage(request));
         return messages;
     }
 
+    /** Agent Loop 后续轮次的继续指令 */
+    private String buildContinueInstruction(ProjectMemory memory, int iteration, int maxIterations) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("[Agent Loop 第 ").append(iteration + 1).append("/").append(maxIterations).append(" 轮]\n");
+        ProjectMemory.Phase phase = projectMemoryService.getCurrentPhase(memory);
+        if (phase != null) {
+            sb.append("请继续执行阶段 ").append(phase.getId()).append(": ").append(phase.getName()).append("\n");
+            if (phase.getFiles() != null && !phase.getFiles().isEmpty()) {
+                sb.append("本阶段目标文件: ").append(String.join(", ", phase.getFiles())).append("\n");
+            }
+        } else {
+            sb.append("请继续完成剩余文件的生成。\n");
+        }
+        sb.append("输出本阶段代码后，附上 <<<AI_PHASE_STATUS>>> 标记更新进度。");
+        if (iteration + 1 >= maxIterations - 1) {
+            sb.append("\n这是最后一轮，完成后输出 <<<AI_GENERATION_COMPLETE>>>。");
+        }
+        return sb.toString();
+    }
+
     /**
-     * 构建系统Prompt - 详细约束项目结构、命名规范、输出格式
+     * 构建系统Prompt - 详细约束项目结构、命名规范、输出格式、Agent Loop 分阶段协议
      */
-    private String buildSystemPrompt(String generationMode, List<Long> knowledgeBaseIds) {
+    private String buildSystemPrompt(String generationMode, List<Long> knowledgeBaseIds,
+            int iteration, int maxIterations, boolean fixMode) {
         StringBuilder sb = new StringBuilder();
 
         // ======= 角色定义 =======
@@ -288,6 +437,49 @@ public class AiGenerationService {
         sb.append("- **增量修改**：你收到的上下文中包含当前项目的完整代码快照，你必须基于现有代码进行修改，而不是每次重新生成全部文件。\n");
         sb.append("- **最小变更原则**：只修改需要变更的文件，未提及的文件保持不变。\n");
         sb.append("- **先总结再输出**：回答时先用自然语言简要说明你做了什么修改、为什么这样改，然后再输出代码。\n\n");
+
+        // ======= Agent Loop 分阶段生成协议 =======
+        if (maxIterations > 1 && !fixMode) {
+            sb.append("# Agent Loop 分阶段生成（重要）\n");
+            sb.append("当需求涉及多个页面/模块/复杂功能时，你必须分阶段生成，每轮只完成一个阶段。\n\n");
+            if (iteration == 0) {
+                sb.append("## 本轮任务（第1轮）：规划 + 执行第1阶段\n");
+                sb.append("1. 先输出分阶段计划（<<<AI_GENERATION_PLAN>>> 标记）\n");
+                sb.append("2. 然后只生成第1阶段的代码文件\n");
+                sb.append("3. 输出阶段状态（<<<AI_PHASE_STATUS>>> 标记）\n\n");
+            } else {
+                sb.append("## 本轮任务（第").append(iteration + 1).append("轮）：继续执行下一阶段\n");
+                sb.append("1. 查看项目记忆中的计划进度\n");
+                sb.append("2. 只生成当前阶段的代码文件（不要重复已完成的文件）\n");
+                sb.append("3. 更新阶段状态（<<<AI_PHASE_STATUS>>> 标记）\n");
+                sb.append("4. 所有阶段完成后输出 <<<AI_GENERATION_COMPLETE>>>\n\n");
+            }
+            sb.append("### 计划输出格式\n");
+            sb.append("```\n");
+            sb.append("<<<AI_GENERATION_PLAN>>>\n");
+            sb.append("{\n");
+            sb.append("  \"architecture\": \"整体架构描述\",\n");
+            sb.append("  \"key_decisions\": [\"技术选型1\", \"技术选型2\"],\n");
+            sb.append("  \"phases\": [\n");
+            sb.append("    {\"id\": 1, \"name\": \"基础框架\", \"status\": \"in_progress\", \"files\": [\"src/index.html\"], \"summary\": \"搭建页面骨架\"},\n");
+            sb.append("    {\"id\": 2, \"name\": \"首页\", \"status\": \"pending\", \"files\": [\"src/pages/home.html\"], \"summary\": \"首页内容\"}\n");
+            sb.append("  ]\n");
+            sb.append("}\n");
+            sb.append("<<<END_AI_GENERATION_PLAN>>>\n");
+            sb.append("```\n\n");
+            sb.append("### 阶段状态输出格式\n");
+            sb.append("```\n");
+            sb.append("<<<AI_PHASE_STATUS>>>\n");
+            sb.append("{\"phase_id\": 1, \"status\": \"completed\", \"summary\": \"本阶段完成了什么\"}\n");
+            sb.append("<<<END_AI_PHASE_STATUS>>>\n");
+            sb.append("```\n\n");
+            sb.append("### 完成标记\n");
+            sb.append("所有阶段完成后，在回复末尾输出一行：`<<<AI_GENERATION_COMPLETE>>>`\n\n");
+            sb.append("### 分阶段原则\n");
+            sb.append("- 每轮最多生成 3-5 个文件，避免单次输出过长被截断\n");
+            sb.append("- 按依赖顺序生成：先框架/布局，再页面，再组件细节\n");
+            sb.append("- 保持各阶段风格一致，参考项目记忆中的架构决策\n\n");
+        }
 
         // ======= 生成模式 =======
         if ("prototype".equals(generationMode)) {
@@ -570,38 +762,49 @@ public class AiGenerationService {
     // ==================== 对话摘要 ====================
 
     /**
-     * 异步检查并更新对话摘要（消息数超阈值时压缩早期历史）
+     * 检查并更新对话摘要（消息数超阈值时压缩早期历史）
      */
-    private void updateSummaryIfNeeded(Conversation conversation) {
+    private void updateSummaryIfNeeded(Conversation conversation, String userInput,
+            String responseText, List<String> changedFiles) {
         try {
             List<Message> allMessages = conversationService.getMessages(conversation.getId());
             if (allMessages.size() <= SUMMARY_THRESHOLD) {
-                return; // 消息数未超阈值，不需要摘要
-            }
-
-            // 取需要被压缩的早期消息（除了最近RECENT_MESSAGES_KEEP条）
-            int compressEnd = allMessages.size() - RECENT_MESSAGES_KEEP;
-            if (compressEnd <= 0)
                 return;
-
-            StringBuilder summaryInput = new StringBuilder();
-            String existingSummary = conversation.getContextSummary();
-            if (existingSummary != null && !existingSummary.isBlank()) {
-                summaryInput.append("已有摘要：\n").append(existingSummary).append("\n\n");
             }
-            summaryInput.append("新增对话内容：\n");
-            for (int i = 0; i < compressEnd; i++) {
-                Message msg = allMessages.get(i);
-                if (msg.getContent() != null) {
-                    String truncated = msg.getContent().length() > 500
-                            ? msg.getContent().substring(0, 500) + "..."
-                            : msg.getContent();
-                    summaryInput.append("[").append(msg.getRole()).append("] ").append(truncated).append("\n");
+
+            int compressEnd = allMessages.size() - RECENT_MESSAGES_KEEP;
+            if (compressEnd <= 0) return;
+
+            List<Map<String, String>> turnRecords = new ArrayList<>();
+            for (int i = 0; i < compressEnd; i += 2) {
+                Message userMsg = allMessages.get(i);
+                if (!"user".equals(userMsg.getRole())) continue;
+                Map<String, String> record = new HashMap<>();
+                record.put("turn", String.valueOf(i / 2 + 1));
+                String intent = userMsg.getContent();
+                record.put("userIntent", intent != null && intent.length() > 80
+                        ? intent.substring(0, 80) + "..." : (intent != null ? intent : ""));
+                if (i + 1 < compressEnd) {
+                    Message assistantMsg = allMessages.get(i + 1);
+                    if ("assistant".equals(assistantMsg.getRole())) {
+                        record.put("aiSummary", projectMemoryService.extractExplanation(assistantMsg.getContent()));
+                    }
                 }
+                turnRecords.add(record);
             }
 
-            // 构建摘要（本地压缩，不调用大模型，避免额外Token消耗）
-            String compressedSummary = buildLocalSummary(existingSummary, allMessages, compressEnd);
+            // 追加当前轮次
+            Map<String, String> currentRecord = new HashMap<>();
+            currentRecord.put("turn", String.valueOf(compressEnd / 2 + 1));
+            currentRecord.put("userIntent", userInput.length() > 80 ? userInput.substring(0, 80) + "..." : userInput);
+            currentRecord.put("aiSummary", projectMemoryService.extractExplanation(responseText));
+            if (!changedFiles.isEmpty()) {
+                currentRecord.put("changedFiles", String.join(", ", changedFiles));
+            }
+            turnRecords.add(currentRecord);
+
+            String compressedSummary = projectMemoryService.buildEnhancedSummary(
+                    conversation.getContextSummary(), turnRecords);
             conversationService.updateSummary(conversation.getId(), compressedSummary);
 
         } catch (Exception e) {
@@ -610,9 +813,9 @@ public class AiGenerationService {
     }
 
     /**
-     * 本地构建对话摘要（不调用大模型）
-     * 提取每轮对话的关键意图和修改内容
+     * 本地构建对话摘要（不调用大模型）— 保留供兼容
      */
+    @SuppressWarnings("unused")
     private String buildLocalSummary(String existingSummary, List<Message> messages, int compressEnd) {
         StringBuilder sb = new StringBuilder();
         if (existingSummary != null && !existingSummary.isBlank()) {
@@ -779,6 +982,64 @@ public class AiGenerationService {
                 })
                 .doOnError(e -> log.error("模型API调用失败: {}", e.getMessage()))
                 .blockLast();
+    }
+
+    // ==================== Agent Loop 辅助 ====================
+
+    private boolean shouldUseAgentLoop(GenerateRequest request, Conversation conversation, ProjectMemory memory) {
+        if (projectMemoryService.isFixModeRequest(
+                request.getContent(),
+                conversationService.getLatestSnapshot(conversation.getId()))) {
+            return false;
+        }
+        if (Boolean.FALSE.equals(request.getAgentLoopEnabled())) return false;
+        if (!agentLoopEnabled && !Boolean.TRUE.equals(request.getAgentLoopEnabled())) return false;
+        if (Boolean.TRUE.equals(request.getAgentLoopEnabled())) return true;
+        if (projectMemoryService.hasPlan(memory) && !projectMemoryService.isAllPhasesCompleted(memory)) return true;
+        return isComplexRequest(request, conversation);
+    }
+
+    private int resolveMaxIterations(GenerateRequest request, boolean useAgentLoop) {
+        if (!useAgentLoop) return 1;
+        if (request.getMaxIterations() != null && request.getMaxIterations() > 0) {
+            return Math.min(request.getMaxIterations(), agentLoopMaxIterations);
+        }
+        return agentLoopMaxIterations;
+    }
+
+    private boolean isComplexRequest(GenerateRequest request, Conversation conversation) {
+        String content = request.getContent();
+        if (content == null) return false;
+        if (content.length() >= agentLoopAutoDetectMinChars) return true;
+        String lower = content.toLowerCase();
+        String[] keywords = {"多页面", "多个页面", "复杂", "管理系统", "后台", "dashboard",
+                "多个模块", "分步", "分阶段", "完整", "全套", "所有页面", "整个项目",
+                "multi-page", "multiple pages", "admin", "portal"};
+        for (String kw : keywords) {
+            if (lower.contains(kw)) return true;
+        }
+        CodeSnapshot snapshot = conversationService.getLatestSnapshot(conversation.getId());
+        if (snapshot != null && snapshot.getFiles() != null) {
+            try {
+                List<?> files = objectMapper.readValue(snapshot.getFiles(), List.class);
+                if (files.size() > 8) return true;
+            } catch (Exception ignored) {
+            }
+        }
+        return false;
+    }
+
+    /** 用内存中的 workingFiles 构建临时快照供 merge/context 使用 */
+    private CodeSnapshot buildWorkingSnapshot(CodeSnapshot base, String workingFiles) {
+        if (workingFiles == null) return base;
+        CodeSnapshot snap = new CodeSnapshot();
+        if (base != null) {
+            snap.setId(base.getId());
+            snap.setVersion(base.getVersion());
+            snap.setConversationId(base.getConversationId());
+        }
+        snap.setFiles(workingFiles);
+        return snap;
     }
 
     // ==================== 工具方法 ====================

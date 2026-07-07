@@ -75,6 +75,14 @@ export default function WorkspaceMain() {
     const [input, setInput] = useState('');
     const [generating, setGenerating] = useState(false);
     const [streamText, setStreamText] = useState('');
+    const [agentSteps, setAgentSteps] = useState<Array<{
+        iteration: number;
+        totalIterations: number;
+        phaseName: string;
+        phaseStatus: string;
+        content?: string;
+        changedFiles?: string[];
+    }>>([]);
     const messagesEndRef = useRef<HTMLDivElement>(null);
     const iframeRef = useRef<HTMLIFrameElement>(null);
 
@@ -177,7 +185,7 @@ export default function WorkspaceMain() {
         const fileUrls = attachments.filter(a => a.type === 'file').map(a => a.url);
         const userMsg = { id: Date.now(), conversationId: convId, role: 'user' as const, content: input, createdAt: new Date().toISOString() };
         addMessage(userMsg);
-        setInput(''); setAttachments([]); setGenerating(true); setStreamText(''); setStreamFiles([]);
+        setInput(''); setAttachments([]); setGenerating(true); setStreamText(''); setStreamFiles([]); setAgentSteps([]);
 
         let fullText = '';
         fetchSSE(
@@ -191,13 +199,32 @@ export default function WorkspaceMain() {
             },
             (event: SseEventData) => {
                 if (event.type === 'text_delta' && event.content) { fullText += event.content; setStreamText(fullText); }
+                else if (event.type === 'agent_step') {
+                    setAgentSteps(prev => {
+                        const step = {
+                            iteration: event.iteration ?? prev.length,
+                            totalIterations: event.totalIterations ?? 1,
+                            phaseName: event.phaseName ?? '生成',
+                            phaseStatus: event.phaseStatus ?? 'executing',
+                            content: event.content,
+                            changedFiles: event.changedFiles,
+                        };
+                        const idx = prev.findIndex(s => s.iteration === step.iteration);
+                        if (idx >= 0) {
+                            const next = [...prev];
+                            next[idx] = step;
+                            return next;
+                        }
+                        return [...prev, step];
+                    });
+                }
                 else if (event.type === 'done') {
                     addMessage({
                         id: event.messageId || Date.now() + 1, conversationId: convId, role: 'assistant',
                         content: fullText, codeSnapshotId: event.snapshotId, tokenUsage: event.tokenUsage,
                         modelUsed: event.model, createdAt: new Date().toISOString(),
                     });
-                    setStreamText(''); setGenerating(false); setStreamFiles([]);
+                    setStreamText(''); setGenerating(false); setStreamFiles([]); setAgentSteps([]);
                     fetchSnapshots(convId).then(() => { if (event.snapshotId) loadSnapshot(event.snapshotId); });
                 }
             },
@@ -388,11 +415,34 @@ export default function WorkspaceMain() {
                             </div>
                         </div>
                     ))}
-                    {(generating || upgrading) && streamText && (
+                    {(generating || upgrading) && (streamText || agentSteps.length > 0) && (
                         <div className={`${styles.message} ${styles.messageAi}`}>
                             <div className={styles.messageAvatar}>AI</div>
                             <div className={styles.messageBubble}>
-                                <pre className={styles.messageContent}>{extractExplanation(streamText)}<span className={styles.cursor}>|</span></pre>
+                                {agentSteps.length > 0 && (
+                                    <div className={styles.agentSteps}>
+                                        {agentSteps.map(step => (
+                                            <div key={step.iteration} className={styles.agentStep}>
+                                                <span className={styles.agentStepBadge}>
+                                                    {step.iteration}/{step.totalIterations}
+                                                </span>
+                                                <span className={styles.agentStepPhase}>{step.phaseName}</span>
+                                                <span className={`${styles.agentStepStatus} ${styles['status_' + step.phaseStatus]}`}>
+                                                    {step.phaseStatus === 'planning' ? '规划中' :
+                                                        step.phaseStatus === 'completed' ? '已完成' : '生成中'}
+                                                </span>
+                                                {step.changedFiles && step.changedFiles.length > 0 && (
+                                                    <span className={styles.agentStepFiles}>
+                                                        {step.changedFiles.length} 个文件
+                                                    </span>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                )}
+                                {streamText && (
+                                    <pre className={styles.messageContent}>{extractExplanation(streamText)}<span className={styles.cursor}>|</span></pre>
+                                )}
                                 {streamFiles.length > 0 && (
                                     <div className={styles.streamFilesHint}>已识别 {streamFiles.length} 个代码文件，实时渲染到右侧 →</div>
                                 )}

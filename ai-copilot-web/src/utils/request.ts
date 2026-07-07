@@ -35,7 +35,7 @@ request.interceptors.response.use(
 export default request;
 
 export interface SseEventData {
-    type: 'text_delta' | 'done' | 'error';
+    type: 'text_delta' | 'agent_step' | 'done' | 'error';
     content?: string;
     messageId?: number;
     snapshotId?: number;
@@ -45,6 +45,14 @@ export interface SseEventData {
     changedFiles?: string[];
     summary?: string;
     error?: string;
+    /** Agent Loop 当前轮次 */
+    iteration?: number;
+    /** Agent Loop 总轮次 */
+    totalIterations?: number;
+    /** 当前阶段名称 */
+    phaseName?: string;
+    /** 阶段状态: planning / executing / completed */
+    phaseStatus?: string;
 }
 
 export function fetchSSE(

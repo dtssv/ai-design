@@ -16,7 +16,7 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class SseEvent {
 
-    /** 事件类型: text_delta / code_delta / snapshot / done / error */
+    /** 事件类型: text_delta / agent_step / code_delta / snapshot / done / error */
     private String type;
     /** 文本增量内容 */
     private String content;
@@ -36,4 +36,12 @@ public class SseEvent {
     private String summary;
     /** 快照版本号（type=done时） */
     private Integer snapshotVersion;
+    /** Agent Loop 当前轮次（type=agent_step时，从1开始） */
+    private Integer iteration;
+    /** Agent Loop 总轮次（type=agent_step时） */
+    private Integer totalIterations;
+    /** 当前阶段名称（type=agent_step时） */
+    private String phaseName;
+    /** 阶段状态: planning / executing / completed（type=agent_step时） */
+    private String phaseStatus;
 }

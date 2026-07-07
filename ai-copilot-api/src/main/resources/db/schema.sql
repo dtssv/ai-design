@@ -104,6 +104,7 @@ CREATE TABLE conversations (
     api_key_source VARCHAR(20) DEFAULT 'platform' COMMENT 'Key来源: platform/personal/team',
     api_key_id BIGINT COMMENT '关联的api_key ID',
     context_summary TEXT COMMENT '对话上下文摘要（滚动压缩）',
+    project_memory JSON COMMENT '项目结构化记忆（架构/阶段/文件索引）',
     created_by BIGINT NOT NULL COMMENT '创建者',
     deleted TINYINT NOT NULL DEFAULT 0,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,

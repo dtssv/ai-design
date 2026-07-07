@@ -735,6 +735,70 @@
     border-radius: 4px;
 }
 
+/* ==================== Agent Loop 进度 ==================== */
+.agentSteps {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 10px;
+    padding: 8px 10px;
+    background: rgba(99, 102, 241, 0.05);
+    border-radius: 8px;
+    border: 1px solid rgba(99, 102, 241, 0.15);
+}
+
+.agentStep {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    flex-wrap: wrap;
+}
+
+.agentStepBadge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 32px;
+    padding: 2px 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--primary);
+    background: rgba(99, 102, 241, 0.12);
+    border-radius: 4px;
+}
+
+.agentStepPhase {
+    font-weight: 500;
+    color: var(--text-primary);
+}
+
+.agentStepStatus {
+    font-size: 11px;
+    padding: 1px 6px;
+    border-radius: 3px;
+}
+
+.status_planning {
+    color: #b45309;
+    background: #fef3c7;
+}
+
+.status_executing {
+    color: #1d4ed8;
+    background: #dbeafe;
+}
+
+.status_completed {
+    color: #15803d;
+    background: #dcfce7;
+}
+
+.agentStepFiles {
+    font-size: 11px;
+    color: #71717a;
+}
+
 .streamBadge {
     display: inline-block;
     margin-left: 8px;

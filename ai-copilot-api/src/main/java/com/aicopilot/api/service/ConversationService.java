@@ -153,6 +153,15 @@ public class ConversationService {
         }
     }
 
+    /** 更新项目结构化记忆 */
+    public void updateProjectMemory(Long conversationId, String projectMemory) {
+        Conversation conversation = conversationMapper.selectById(conversationId);
+        if (conversation != null) {
+            conversation.setProjectMemory(projectMemory);
+            conversationMapper.updateById(conversation);
+        }
+    }
+
     /** 获取最近N条消息（用于构建Prompt上下文） */
     public List<Message> getRecentMessages(Long conversationId, int limit) {
         List<Message> all = messageMapper.selectList(

@@ -31,4 +31,13 @@ public class GenerateRequest {
      * 非空时AI只对指定文件进行修改
      */
     private List<String> targetFiles;
+
+    /**
+     * 是否启用 Agent Loop 分阶段生成（可选）
+     * null=自动判断（复杂需求时启用），true=强制启用，false=禁用
+     */
+    private Boolean agentLoopEnabled;
+
+    /** Agent Loop 最大轮次（可选，默认由配置决定） */
+    private Integer maxIterations;
 }
